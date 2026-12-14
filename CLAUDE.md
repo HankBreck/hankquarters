@@ -27,6 +27,8 @@ Never point a dev instance at the live data directory.
 ## Using it from a Claude session
 
 - MCP: `http://127.0.0.1:4800/mcp` (tool names are op names with `_` for `.`).
+- Notes: add to a note with `notes.append`; to rewrite one, read it with `notes.get` and pass its
+  `updated_at` as `expected_updated_at`, so an edit Hank is making isn't overwritten.
 - CLI: `hq ops`, `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
 

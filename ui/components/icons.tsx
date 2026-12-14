@@ -16,6 +16,13 @@ export const TodayIcon = () => (
   </svg>
 );
 
+export const NotesIcon = () => (
+  <svg {...base}>
+    <rect x="3" y="1.5" width="10" height="13" rx="2" />
+    <path d="M5.5 5h5M5.5 8h5M5.5 11h3" />
+  </svg>
+);
+
 export const DiffIcon = () => (
   <svg {...base}>
     <path d="M5 2.5v5M2.5 5h5M9 11h4.5" />

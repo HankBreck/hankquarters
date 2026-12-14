@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message);
+  }
+}
 
 export async function call<T>(name: string, input: unknown = {}): Promise<T> {
   const res = await fetch(`/api/ops/${name}`, {
@@ -9,7 +13,7 @@ export async function call<T>(name: string, input: unknown = {}): Promise<T> {
     body: JSON.stringify(input),
   });
   const body = await res.json();
-  if (!res.ok) throw new ApiError(body.error?.message ?? `HTTP ${res.status}`);
+  if (!res.ok) throw new ApiError(body.error?.message ?? `HTTP ${res.status}`, body.error?.code);
   return body.result as T;
 }
 

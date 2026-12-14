@@ -258,6 +258,7 @@ function buildMenu() {
       label: "File",
       submenu: [
         { label: "New Todo", accelerator: "CmdOrCtrl+N", click: () => { showMain("today"); send(mainWindow!, "new-todo"); } },
+        { label: "New Note", accelerator: "Alt+CmdOrCtrl+N", click: () => { showMain("notes"); send(mainWindow!, "new-note"); } },
         { label: "Quick Capture", accelerator: CAPTURE_SHORTCUT, registerAccelerator: false, click: toggleCapture },
         { type: "separator" },
         { role: "close" },

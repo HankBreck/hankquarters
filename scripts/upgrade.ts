@@ -259,7 +259,7 @@ if (hash === installedHash && existsSync(INSTALL_PATH)) {
 } else {
   try {
     run(["bun", "install", "--frozen-lockfile"], shellDir);
-    if (!existsSync(join(shellDir, "node_modules", "electron", "dist"))) run(["node", "node_modules/electron/install.js"], shellDir);
+    if (!existsSync(join(shellDir, "node_modules", "electron", "dist"))) run(["bun", "node_modules/electron/install.js"], shellDir);
     run(["bun", "run", "typecheck:shell"], releaseDir);
     const wasRunning = tryRun(["pgrep", "-x", APP_NAME], home) !== undefined;
     if (wasRunning) {

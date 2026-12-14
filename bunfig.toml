@@ -1,0 +1,3 @@
+[install]
+# Public packages only, whatever registry a global ~/.npmrc names.
+registry = "https://registry.npmjs.org/"

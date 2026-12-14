@@ -21,12 +21,11 @@ const BASE = process.env.HQ_URL ?? "http://127.0.0.1:4800";
 const IS_DEV_INSTANCE = BASE !== "http://127.0.0.1:4800";
 const CAPTURE_SHORTCUT = process.env.HQ_CAPTURE_SHORTCUT ?? "Alt+Shift+Space";
 
-// A dev shell next to the installed app needs its own profile, or the single-instance lock and
-// saved window state would collide with the real one.
-if (IS_DEV_INSTANCE) {
-  app.setName("Hankquarters Dev");
-  app.setPath("userData", `${app.getPath("userData")} Dev`);
-}
+// Electron's default profile folder, "Hankquarters", is the daemon's data folder on a
+// case-insensitive disk, so the app keeps its profile in a subfolder. A dev shell gets its own,
+// or its single-instance lock and window state would collide with the installed app's.
+if (IS_DEV_INSTANCE) app.setName("Hankquarters Dev");
+app.setPath("userData", join(app.getPath("appData"), "hankquarters", IS_DEV_INSTANCE ? "app-dev" : "app"));
 
 if (!app.requestSingleInstanceLock()) app.quit();
 

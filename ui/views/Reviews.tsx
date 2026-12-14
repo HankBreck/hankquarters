@@ -702,6 +702,8 @@ function ReviewPane({
   useEffect(() => {
     if (!focus || !built || !review) return;
     onFocused();
+    // A walkthrough that crossed PRs remounts this pane; keep the keyboard on the diff.
+    if (!document.activeElement || document.activeElement === document.body) host.current?.focus({ preventScroll: true });
     if (focus.thread) jumpToRef({ type: "local", id: focus.thread });
     else if (focus.walkthrough || focus.step) {
       const target = review.walkthroughs.find((w) => w.id === focus.walkthrough) ?? doc;
@@ -870,11 +872,31 @@ function ReviewPane({
     }
   }
 
+  const stepKeys = useRef({ next: () => {}, prev: () => {} });
+  stepKeys.current = {
+    next: () => stepIndex < steps.length - 1 && goToStep(stepIndex + 1),
+    prev: () => stepIndex > 0 && goToStep(stepIndex - 1),
+  };
+
+  // Steps move from anywhere in the reviewer, not only the focused diff, unless Hank is typing.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (!host.current?.offsetParent) return;
+      const t = e.target as HTMLElement;
+      if (t.closest("input, textarea, select, [contenteditable=true], .palette")) return;
+      if (e.key === "ArrowRight" || e.key === "]") stepKeys.current.next();
+      else if (e.key === "ArrowLeft" || e.key === "[") stepKeys.current.prev();
+      else return;
+      e.preventDefault();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, []);
+
   function onDiffKey(e: React.KeyboardEvent) {
     if (e.key === "ArrowDown" || e.key === "j") moveLine(1);
     else if (e.key === "ArrowUp" || e.key === "k") moveLine(-1);
-    else if (e.key === "]") goToStep(Math.min(stepIndex + 1, steps.length - 1));
-    else if (e.key === "[" && stepIndex > 0) goToStep(stepIndex - 1);
     else if (e.key === "Enter") composer.current?.focus();
     else if (e.key === "Escape") setSel(undefined);
     else return;
@@ -978,7 +1000,7 @@ function ReviewPane({
         <div className="diff-bar">
           {activeStep ? (
             <>
-              <button className="tool-button" disabled={stepIndex <= 0} onClick={() => goToStep(stepIndex - 1)} title="Previous step ([)">
+              <button className="tool-button" disabled={stepIndex <= 0} onClick={() => goToStep(stepIndex - 1)} title="Previous step (←)">
                 ‹
               </button>
               <span className="diff-bar-step">
@@ -987,7 +1009,7 @@ function ReviewPane({
                 </span>
                 {activeStep.title}
               </span>
-              <button className="tool-button" disabled={stepIndex >= steps.length - 1} onClick={() => goToStep(stepIndex + 1)} title="Next step (])">
+              <button className="tool-button" disabled={stepIndex >= steps.length - 1} onClick={() => goToStep(stepIndex + 1)} title="Next step (→)">
                 ›
               </button>
             </>
@@ -1395,7 +1417,7 @@ function WalkthroughList({
           </div>
         );
       })}
-      <div className="composer-hint">] and [ move between steps, across PRs</div>
+      <div className="composer-hint">← and → move between steps, across PRs</div>
     </div>
   );
 }

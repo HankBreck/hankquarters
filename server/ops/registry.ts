@@ -1,16 +1,20 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
+import type { GitHub } from "../github.ts";
 
 export type OpContext = {
   db: Database;
   /** Broadcast a change so every UI, CLI follower and Claude watcher sees it. */
   emit: (topic: string, data?: unknown) => void;
+  github: GitHub;
 };
 
 export type Op<I extends z.ZodType = z.ZodType, O = unknown> = {
   name: string;
   description: string;
   input: I;
+  /** False keeps the op off the MCP endpoint, for actions only Hank takes from the UI. */
+  mcp?: boolean;
   handler: (ctx: OpContext, input: z.infer<I>) => O | Promise<O>;
 };
 
@@ -33,6 +37,7 @@ export type OpInfo = {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  mcp: boolean;
 };
 
 export type Registry = {
@@ -48,7 +53,7 @@ export function createRegistry(ops: Op<any, any>[]): Registry {
   }
   const infos: OpInfo[] = ops.map((op) => {
     const { $schema: _, ...schema } = z.toJSONSchema(op.input, { io: "input" }) as Record<string, unknown>;
-    return { name: op.name, description: op.description, inputSchema: schema };
+    return { name: op.name, description: op.description, inputSchema: schema, mcp: op.mcp !== false };
   });
 
   return {

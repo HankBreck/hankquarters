@@ -34,6 +34,11 @@ Never point a dev instance at the live data directory.
   `canvas.patch_block` and he sees them update in place. Pass `notify` to send a desktop notification.
   His questions arrive on the `questions` topic (`hq events --topic questions` under Monitor) and in
   `canvas.questions`; answer with `canvas.comment`.
+- Reviews: start with `review.open` (`"owner/repo#123"` or a PR URL). Read the code from a local
+  checkout, then add a reading plan with `review.set_plan` (stops are new-file line ranges), notes and
+  answers with `review.comment` (anchored to a diff line, or the whole PR), and comments meant for
+  GitHub with `review.draft`. Drafts stay local: only Hank posts them, from the UI. His questions
+  arrive on the same `questions` topic (`kind: "review"`) and in `review.questions`.
 - CLI: `hq ops`, `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
 

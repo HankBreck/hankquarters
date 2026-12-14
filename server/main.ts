@@ -15,6 +15,7 @@ const app = startApp({
   dataDir: dataDir(),
   release: releaseId(),
   dev: process.env.HQ_DEV === "1",
+  pollGitHub: true,
 });
 globalThis.__hqApp = app;
 console.log(`hankquarters ${releaseId()} listening on ${app.url} (data: ${dataDir()})`);

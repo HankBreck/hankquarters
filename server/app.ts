@@ -2,6 +2,7 @@ import type { Server } from "bun";
 import type { Database } from "bun:sqlite";
 import index from "../ui/index.html";
 import { openDb } from "./db.ts";
+import { type GitHub, ghCli } from "./github.ts";
 import { handleMcp } from "./mcp.ts";
 import { buildRegistry } from "./ops/index.ts";
 import { OpError, type OpContext, type Registry } from "./ops/registry.ts";
@@ -12,6 +13,9 @@ export type AppOptions = {
   release: string;
   dev?: boolean;
   migrationsDir?: string;
+  github?: GitHub;
+  /** Refresh the PR list from GitHub in the background. */
+  pollGitHub?: boolean;
 };
 
 export type App = {
@@ -40,6 +44,7 @@ export function startApp(opts: AppOptions): App {
     emit: (topic, data) => {
       server.publish("events", JSON.stringify({ topic, data: data ?? null, ts: Date.now() }));
     },
+    github: opts.github ?? ghCli(),
   };
 
   server = Bun.serve({
@@ -98,12 +103,17 @@ export function startApp(opts: AppOptions): App {
     },
   });
 
+  // A failed background sync is kept for review.list to show; it must not take the daemon down.
+  const pollSync = () => registry.call(ctx, "review.sync", {}).catch(() => undefined);
+  const timers = opts.pollGitHub ? [setTimeout(pollSync, 3_000), setInterval(pollSync, 5 * 60_000)] : [];
+
   return {
     server,
     db,
     registry,
     url: `http://127.0.0.1:${server.port}`,
     stop: async () => {
+      for (const t of timers) clearTimeout(t);
       // Let in-flight requests finish; open WebSockets would otherwise hold the stop forever.
       await Promise.race([server.stop(false), Bun.sleep(2000)]);
       await server.stop(true);

@@ -22,6 +22,14 @@ const MARK: Record<RowKind, string> = {
   [RowKind.Thread]: "",
 };
 
+export type ViewportOptions = {
+  threadHeight?: number;
+  /** Extra classes for a row, e.g. selection; re-read for visible rows by refresh(). */
+  rowClass?: (index: number) => string;
+  onRowMouseDown?: (index: number, event: MouseEvent) => void;
+  onRowContextMenu?: (index: number, event: MouseEvent) => void;
+};
+
 /**
  * Renders a flat row list with a fixed pool of DOM nodes, whatever its length. Kept outside React
  * so scrolling never reconciles a tree: rows leaving the window give their element to rows entering
@@ -29,26 +37,77 @@ const MARK: Record<RowKind, string> = {
  */
 export class DiffViewport {
   private readonly spacer = document.createElement("div");
-  private readonly offsets: Float64Array;
+  private offsets: Float64Array = new Float64Array(1);
   private readonly active = new Map<number, HTMLElement>();
   private readonly free: HTMLElement[] = [];
   private frame = 0;
 
   constructor(
     private readonly el: HTMLElement,
-    private readonly rows: Row[],
+    private rows: Row[],
+    private readonly opts: ViewportOptions = {},
   ) {
-    this.offsets = new Float64Array(rows.length + 1);
-    for (let i = 0; i < rows.length; i++) {
-      this.offsets[i + 1] = this.offsets[i]! + (rows[i]![0] === RowKind.Thread ? THREAD_HEIGHT : LINE_HEIGHT);
-    }
     this.el.classList.add("diff-viewport");
     this.spacer.className = "diff-spacer";
-    this.spacer.style.height = `${this.offsets[rows.length]}px`;
     this.el.append(this.spacer);
     this.el.addEventListener("scroll", this.onScroll, { passive: true });
+    this.el.addEventListener("mousedown", this.onMouseDown);
+    this.el.addEventListener("contextmenu", this.onContextMenu);
+    this.setRows(rows);
+  }
+
+  /** Swaps in a new row list, keeping the scroll position; every visible row is redrawn. */
+  setRows(rows: Row[]) {
+    this.rows = rows;
+    const threadHeight = this.opts.threadHeight ?? THREAD_HEIGHT;
+    this.offsets = new Float64Array(rows.length + 1);
+    for (let i = 0; i < rows.length; i++) {
+      this.offsets[i + 1] = this.offsets[i]! + (rows[i]![0] === RowKind.Thread ? threadHeight : LINE_HEIGHT);
+    }
+    this.spacer.style.height = `${this.offsets[rows.length]}px`;
+    this.refresh();
+  }
+
+  /** Lets rows be wider than the viewport, so long lines scroll sideways instead of being cut off. */
+  setContentWidth(px: number) {
+    this.spacer.style.minWidth = `${px}px`;
+  }
+
+  /** Redraws the visible rows, e.g. after the selection changed. */
+  refresh() {
+    for (const node of this.active.values()) this.free.push(node);
+    this.active.clear();
     this.render();
   }
+
+  rowTop(index: number): number {
+    return this.offsets[Math.max(0, Math.min(index, this.rows.length))]!;
+  }
+
+  /** Scrolls only if the row is outside the visible area, leaving it a third of the way down. */
+  reveal(index: number) {
+    const top = this.rowTop(index);
+    const view = this.el.scrollTop;
+    if (top < view || top + LINE_HEIGHT > view + this.el.clientHeight) {
+      this.el.scrollTop = Math.max(0, top - this.el.clientHeight / 3);
+      this.render();
+    }
+  }
+
+  private rowFromEvent(e: MouseEvent): number | undefined {
+    const node = (e.target as HTMLElement).closest<HTMLElement>(".diff-row");
+    return node?.dataset.index === undefined ? undefined : Number(node.dataset.index);
+  }
+
+  private onMouseDown = (e: MouseEvent) => {
+    const index = this.rowFromEvent(e);
+    if (index !== undefined) this.opts.onRowMouseDown?.(index, e);
+  };
+
+  private onContextMenu = (e: MouseEvent) => {
+    const index = this.rowFromEvent(e);
+    if (index !== undefined) this.opts.onRowContextMenu?.(index, e);
+  };
 
   get totalHeight(): number {
     return this.offsets[this.rows.length]!;
@@ -66,6 +125,8 @@ export class DiffViewport {
   destroy() {
     cancelAnimationFrame(this.frame);
     this.el.removeEventListener("scroll", this.onScroll);
+    this.el.removeEventListener("mousedown", this.onMouseDown);
+    this.el.removeEventListener("contextmenu", this.onContextMenu);
     this.el.replaceChildren();
   }
 
@@ -91,7 +152,10 @@ export class DiffViewport {
   }
 
   render() {
-    if (this.rows.length === 0) return;
+    if (this.rows.length === 0) {
+      for (const node of this.free) node.style.display = "none";
+      return;
+    }
     const top = Math.max(0, this.el.scrollTop - OVERSCAN_PX);
     const bottom = this.el.scrollTop + this.el.clientHeight + OVERSCAN_PX;
     const first = this.rowAt(top);
@@ -115,12 +179,17 @@ export class DiffViewport {
 
   private fill(node: HTMLElement, index: number) {
     const [kind, oldNo, newNo, html] = this.rows[index]!;
-    node.className = `diff-row ${KIND_CLASS[kind]}`;
+    const extra = this.opts.rowClass?.(index);
+    node.className = extra ? `diff-row ${KIND_CLASS[kind]} ${extra}` : `diff-row ${KIND_CLASS[kind]}`;
+    node.dataset.index = String(index);
     node.style.display = "";
     node.style.transform = `translateY(${this.offsets[index]}px)`;
     node.style.height = `${this.offsets[index + 1]! - this.offsets[index]!}px`;
     if (kind === RowKind.Thread) {
       node.innerHTML = `<div class="thread">${html}</div>`;
+    } else if (kind === RowKind.File && (oldNo || newNo)) {
+      // File rows carry the file's added and removed line counts in the number slots.
+      node.innerHTML = `<span class="file-name">${html}</span><span class="file-stat"><span class="plus">+${oldNo}</span> <span class="minus">−${newNo}</span></span>`;
     } else if (kind === RowKind.File || kind === RowKind.Hunk) {
       node.innerHTML = html;
     } else {

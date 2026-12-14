@@ -86,7 +86,7 @@ test("every op is an MCP tool Claude can list and call", async () => {
   const { tools } = await mcp("tools/list");
   const add = tools.find((t: any) => t.name === "todos_add");
   expect(add.inputSchema.type).toBe("object");
-  expect(tools).toHaveLength(app.registry.list().length);
+  expect(tools).toHaveLength(app.registry.list().filter((op) => op.mcp).length);
 
   const ok = await mcp("tools/call", { name: "todos_add", arguments: { text: "from claude" } });
   expect(JSON.parse(ok.content[0].text).text).toBe("from claude");

@@ -24,7 +24,7 @@ export async function handleMcp(req: Request, registry: Registry, ctx: OpContext
   }
   if (msg.id === undefined || msg.id === null) return new Response(null, { status: 202 });
 
-  const opsByTool = new Map(registry.list().map((op) => [toolName(op.name), op]));
+  const opsByTool = new Map(registry.list().filter((op) => op.mcp).map((op) => [toolName(op.name), op]));
   switch (msg.method) {
     case "initialize": {
       const requested = msg.params?.protocolVersion;

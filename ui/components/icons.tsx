@@ -43,3 +43,12 @@ export const SearchIcon = () => (
     <path d="M10.5 10.5l3 3" />
   </svg>
 );
+
+export const ReviewIcon = () => (
+  <svg {...base}>
+    <circle cx="4.5" cy="3.5" r="1.6" />
+    <circle cx="4.5" cy="12.5" r="1.6" />
+    <circle cx="11.5" cy="12.5" r="1.6" />
+    <path d="M4.5 5.1v5.8M11.5 10.9V7.5a2.5 2.5 0 0 0-2.5-2.5H7.5M9 3.5L7.5 5 9 6.5" />
+  </svg>
+);

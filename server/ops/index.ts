@@ -1,0 +1,7 @@
+import { createRegistry } from "./registry.ts";
+import { systemOps } from "./system.ts";
+import { todoOps } from "./todos.ts";
+
+export function buildRegistry() {
+  return createRegistry([...todoOps, ...systemOps]);
+}

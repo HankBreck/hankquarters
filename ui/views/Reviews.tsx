@@ -9,6 +9,7 @@ import { call, onEvent, useOp } from "../lib/api.ts";
 import { useCommands } from "../lib/commands.ts";
 import { contextMenu, desktop, isDesktop } from "../lib/desktop.ts";
 import { Markdown } from "../notes/markdown.tsx";
+import { WalkthroughOverview } from "./WalkthroughOverview.tsx";
 
 type Side = "LEFT" | "RIGHT";
 type ListResult = { prs: PrSummary[]; walkthroughs: WalkthroughSummary[]; sync: { at: string | null; error: string | null; running: boolean } };
@@ -41,7 +42,10 @@ function routeParams() {
     thread || step || path || params.has("walkthrough")
       ? { thread, walkthrough: params.get("walkthrough") ?? undefined, step, path, side: params.get("side") === "LEFT" ? "LEFT" : "RIGHT", line: num("line"), end: num("end") }
       : undefined;
-  return { pr: params.get("pr") ?? undefined, focus };
+  const pr = params.get("pr") ?? undefined;
+  // A walkthrough with no PR or step named shows its overview.
+  const overview = !pr && !step ? (params.get("walkthrough") ?? undefined) : undefined;
+  return { pr, focus: overview ? undefined : focus, overview };
 }
 
 /** Something to bring into view once the PR is open: a thread, a walkthrough step, or a range of lines. */
@@ -55,6 +59,7 @@ export function Reviews() {
   const { data: list } = useOp<ListResult>("review.list", {}, ["reviews"]);
   const [key, setKey] = useState(() => routeParams().pr ?? localStorage.getItem("hq.reviews.selected") ?? undefined);
   const [focus, setFocus] = useState(() => routeParams().focus);
+  const [overview, setOverview] = useState(() => routeParams().overview);
   const [listWidth, setListWidth] = useStoredWidth("hq.reviews.listWidth", 270);
   const [listHidden, setListHidden] = useState(() => localStorage.getItem("hq.reviews.listHidden") === "1");
   useEffect(() => localStorage.setItem("hq.reviews.listHidden", listHidden ? "1" : "0"), [listHidden]);
@@ -66,6 +71,7 @@ export function Reviews() {
       const params = routeParams();
       if (params.pr) setKey(params.pr);
       if (params.focus) setFocus(params.focus);
+      setOverview(params.overview);
     };
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
@@ -78,12 +84,18 @@ export function Reviews() {
   const select = useCallback((next: string) => {
     if (location.hash.startsWith("#reviews")) history.replaceState(null, "", `#reviews?pr=${encodeURIComponent(next)}`);
     setKey(next);
+    setOverview(undefined);
   }, []);
 
   /** Opens a step's PR with the step showing; a walkthrough without a step resumes at its first unread one. */
   const openAt = useCallback((pr: string, at: Focus) => {
     select(pr);
     setFocus(at);
+  }, []);
+
+  const showOverview = useCallback((id: string) => {
+    if (location.hash.startsWith("#reviews")) history.replaceState(null, "", `#reviews?walkthrough=${encodeURIComponent(id)}`);
+    setOverview(id);
   }, []);
 
   async function openWalkthrough(id: string) {
@@ -180,7 +192,7 @@ export function Reviews() {
                   <div
                     key={w.id}
                     className="note-row pr-row walk-row"
-                    onMouseDown={(e) => e.button === 0 && openWalkthrough(w.id)}
+                    onMouseDown={(e) => e.button === 0 && showOverview(w.id)}
                     onContextMenu={async (e) => {
                       const picked = await contextMenu(e, [{ id: "delete", label: "Delete Walkthrough" }]);
                       if (picked === "delete" && confirm(`Delete the walkthrough "${w.title}"? Its PRs and comments stay.`)) call("review.delete_walkthrough", { id: w.id });
@@ -214,8 +226,14 @@ export function Reviews() {
             )}
           </div>
         </div>
-        {key ? (
-          <ReviewPane key={key} prKey={key} focus={focus} onFocused={() => setFocus(undefined)} onSelectPr={select} onOpenAt={openAt} />
+        {overview ? (
+          <WalkthroughOverview
+            key={overview}
+            id={overview}
+            onOpen={(pr, step) => openAt(pr, step ? { walkthrough: overview, step, side: "RIGHT" } : { walkthrough: overview, side: "RIGHT" })}
+          />
+        ) : key ? (
+          <ReviewPane key={key} prKey={key} focus={focus} onFocused={() => setFocus(undefined)} onSelectPr={select} onOpenAt={openAt} onOverview={showOverview} />
         ) : (
           <div className="note-placeholder">No pull request selected</div>
         )}
@@ -491,12 +509,14 @@ function ReviewPane({
   onFocused,
   onSelectPr,
   onOpenAt,
+  onOverview,
 }: {
   prKey: string;
   focus?: Focus;
   onFocused: () => void;
   onSelectPr: (key: string) => void;
   onOpenAt: (pr: string, at: Focus) => void;
+  onOverview: (walkthrough: string) => void;
 }) {
   const { data: review, error, refetch } = useOp<Review>("review.get", { pr: prKey }, []);
   const [openError, setOpenError] = useState<string>();
@@ -512,6 +532,11 @@ function ReviewPane({
   });
   const [submitting, setSubmitting] = useState(false);
   const [inspectorWidth, setInspectorWidth] = useStoredWidth("hq.reviews.inspectorWidth", 330);
+  // The old side's share of a split diff.
+  const [split, setSplit] = useState(() => Number(localStorage.getItem("hq.reviews.split")) || 0.5);
+  const splitRef = useRef(split);
+  splitRef.current = split;
+  useEffect(() => localStorage.setItem("hq.reviews.split", String(split)), [split]);
   const [flashing, setFlashing] = useState<Set<string>>(new Set());
   const [composeMode, setComposeMode] = useState<"ask" | "draft">("ask");
   const [text, setText] = useState("");
@@ -619,8 +644,9 @@ function ReviewPane({
       if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
-      const side = e.clientX < rect.left + rect.width / 2 ? "l" : "r";
-      const max = Math.max(0, 80 + diff.max_cols * 7.3 - rect.width / 2);
+      const leftWidth = rect.width * splitRef.current;
+      const side = e.clientX < rect.left + leftWidth ? "l" : "r";
+      const max = Math.max(0, 80 + diff.max_cols * 7.3 - (side === "l" ? leftWidth : rect.width - leftWidth));
       offsets[side] = Math.min(max, Math.max(0, offsets[side] + e.deltaX));
       el.style.setProperty(`--sx-${side}`, `${offsets[side]}px`);
     };
@@ -1032,7 +1058,43 @@ function ReviewPane({
             ))}
           </div>
         </div>
-        <div className={`review-diff diff-viewport mode-${mode}`} ref={host} tabIndex={0} onKeyDown={onDiffKey} />
+        <div className="diff-wrap">
+          <div
+            className={`review-diff diff-viewport mode-${mode}`}
+            ref={host}
+            tabIndex={0}
+            onKeyDown={onDiffKey}
+            style={{ "--split": `${split * 100}%` } as React.CSSProperties}
+          />
+          {mode === "split" && (
+            <div
+              className="split-handle"
+              style={{ left: `${split * 100}%` }}
+              role="separator"
+              aria-orientation="vertical"
+              title="Drag to resize; double-click to center"
+              onDoubleClick={() => setSplit(0.5)}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                const el = e.currentTarget;
+                const box = el.parentElement!.getBoundingClientRect();
+                el.setPointerCapture(e.pointerId);
+                document.body.classList.add("resizing");
+                const move = (m: PointerEvent) => setSplit(Math.min(0.85, Math.max(0.15, (m.clientX - box.left) / box.width)));
+                const up = () => {
+                  el.removeEventListener("pointermove", move);
+                  el.removeEventListener("pointerup", up);
+                  el.removeEventListener("pointercancel", up);
+                  document.body.classList.remove("resizing");
+                };
+                el.addEventListener("pointermove", move);
+                el.addEventListener("pointerup", up);
+                el.addEventListener("pointercancel", up);
+              }}
+            />
+          )}
+        </div>
         {!diff && <div className="review-loading">{pr?.synced_at ? "Loading diff…" : "Fetching from GitHub…"}</div>}
       </div>
       <aside className="inspector">
@@ -1092,6 +1154,7 @@ function ReviewPane({
               active={stepIndex}
               onGo={(i) => goToStep(i)}
               onRef={jumpToRef}
+              onOverview={onOverview}
               onPick={(id) => {
                 setWalkId(id);
                 setStepIndex(-1);
@@ -1320,6 +1383,7 @@ function WalkthroughList({
   onGo,
   onRef,
   onPick,
+  onOverview,
 }: {
   review: Review;
   doc?: WalkthroughDoc;
@@ -1327,6 +1391,7 @@ function WalkthroughList({
   onGo: (i: number) => void;
   onRef: (r: ThreadRef) => void;
   onPick: (id: string) => void;
+  onOverview: (id: string) => void;
 }) {
   const [overviewOpen, setOverviewOpen] = useState(false);
   if (!doc) {
@@ -1349,7 +1414,12 @@ function WalkthroughList({
           ))}
         </select>
       )}
-      <div className="walk-title">{doc.title}</div>
+      <div className="walk-title">
+        {doc.title}
+        <button className="link-button" onClick={() => onOverview(doc.id)}>
+          Overview
+        </button>
+      </div>
       {doc.overview && (
         <div className={active < 0 || overviewOpen ? "walk-overview md" : "walk-overview md collapsed"} onMouseDown={() => active >= 0 && setOverviewOpen(!overviewOpen)}>
           <Markdown source={doc.overview} />

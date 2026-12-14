@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
+import { classifyFile, type FileKind } from "../diff/classify.ts";
 import { escapeHtml, highlighterFor } from "../diff/highlight.ts";
 import { lineAt, parsePatch, relocate, type Side } from "../diff/patch.ts";
 import { type Row, RowKind } from "../diff/rows.ts";
@@ -709,12 +710,45 @@ export type WalkthroughStep = {
   comments: number;
 };
 
+/** Lines added and removed, in total and by kind of file. */
+export type LineStats = { additions: number; deletions: number; files: number; by: Record<FileKind, { additions: number; deletions: number; files: number }> };
+
+export type WalkthroughPr = {
+  key: string;
+  repo: string;
+  number: number;
+  title: string;
+  note: string;
+  url: string;
+  state: string;
+  is_draft: number;
+  checks: string | null;
+  base_ref: string;
+  /** The PR this one is stacked on, when that PR is open. */
+  parent: string | null;
+  stats: LineStats;
+};
+
+function lineStats(db: Database, pr: string): LineStats {
+  const zero = () => ({ additions: 0, deletions: 0, files: 0 });
+  const stats: LineStats = { ...zero(), by: { prod: zero(), test: zero(), migration: zero(), generated: zero() } };
+  for (const f of fileRows(db, pr)) {
+    const k = stats.by[classifyFile(f.path)];
+    for (const t of [stats, k]) {
+      t.additions += f.additions;
+      t.deletions += f.deletions;
+      t.files++;
+    }
+  }
+  return stats;
+}
+
 export type WalkthroughDoc = {
   id: string;
   title: string;
   overview: string;
   updated_at: string;
-  prs: { key: string; repo: string; number: number; title: string; note: string }[];
+  prs: WalkthroughPr[];
   steps: WalkthroughStep[];
 };
 
@@ -723,10 +757,25 @@ export type WalkthroughSummary = { id: string; title: string; updated_at: string
 function readWalkthrough(db: Database, id: string): WalkthroughDoc {
   const head = db.query<{ title: string; overview: string; updated_at: string }, [string]>("SELECT title, overview, updated_at FROM walkthroughs WHERE id = ?").get(id)!;
   const prs = db
-    .query<{ key: string; repo: string; number: number; title: string; note: string }, [string]>(
-      "SELECT p.key, p.repo, p.number, p.title, w.note FROM walkthrough_prs w JOIN prs p ON p.key = w.pr WHERE w.walkthrough = ? ORDER BY w.position",
-    )
-    .all(id);
+    .query<{ key: string; note: string }, [string]>("SELECT pr AS key, note FROM walkthrough_prs WHERE walkthrough = ? ORDER BY position")
+    .all(id)
+    .map(({ key, note }): WalkthroughPr => {
+      const p = summary(db, key);
+      return {
+        key,
+        repo: p.repo,
+        number: p.number,
+        title: p.title,
+        note,
+        url: p.url,
+        state: p.state,
+        is_draft: p.is_draft,
+        checks: p.checks,
+        base_ref: p.base_ref,
+        parent: p.parent,
+        stats: lineStats(db, key),
+      };
+    });
   const steps = stepRows(db, id).map(({ anchor_text: _, sha: __, ...s }) => ({
     ...s,
     comments: s.pr && s.path && s.side && s.start_line && s.end_line ? commentCount(db, s.pr, s.path, s.side, s.start_line, s.end_line) : 0,

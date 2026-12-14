@@ -136,26 +136,43 @@ test("context comes from the file at the head, Hank can ask about it, but only d
   expect(draft.body.error.message).toContain("GitHub only takes comments on lines in the diff");
 });
 
-test("walkthrough steps point at changed files only, and keep Hank's tick when Claude rewrites them", async () => {
-  const step = { id: "core", title: "Core", body: "Read this", path: "src/app.py", start_line: 1, end_line: 6 };
-  expect((await op("review.set_walkthrough", { pr: "acme/widgets#2", steps: [{ ...step, path: "src/other.py" }] })).status).toBe(400);
-  await op("review.set_walkthrough", { pr: "acme/widgets#2", overview: "Why", steps: [step] });
-  await op("review.check_step", { pr: "acme/widgets#2", id: "core", done: true });
-  await op("review.set_walkthrough", { pr: "acme/widgets#2", overview: "Why, revised", steps: [{ id: "intro", title: "Intro", body: "Prose only" }, step] });
-  const review = (await op("review.get", { pr: "acme/widgets#2" })).body.result;
-  expect(review.walkthrough.overview).toBe("Why, revised");
-  expect(review.steps.map((s: any) => [s.id, s.path, s.done])).toEqual([
-    ["intro", null, 0],
-    ["core", "src/app.py", 1],
+test("a walkthrough spans a stack: steps name their PR, and Hank's ticks survive a rewrite", async () => {
+  fake.files.set(1, [{ path: "src/base.py", old_path: null, status: "added", additions: 2, deletions: 0, patch: "@@ -0,0 +1,2 @@\n+def base():\n+    pass" }]);
+  fake.blobs.set("sha-1", "def base():\n    pass\n");
+  const doc = (step: object) => ({
+    id: "stack",
+    title: "The stack",
+    prs: ["acme/widgets#1", "acme/widgets#2"],
+    overview: "Why",
+    steps: [{ id: "intro", title: "Intro", body: "Prose only" }, { id: "base", pr: "acme/widgets#1", title: "Base", body: "", path: "src/base.py", match: "def base", lines: 2 }, step],
+  });
+  const core = { id: "core", title: "Core", body: "", path: "src/app.py", match: "renamed", lines: 1 };
+  expect((await op("review.set_walkthrough", doc(core))).body.error.message).toContain("say which PR");
+  // PR 1 was never opened; posting the walkthrough fetches it.
+  const posted = (await op("review.set_walkthrough", doc({ ...core, pr: "acme/widgets#2" }))).body.result;
+  expect(posted.steps.map((s: any) => [s.id, s.pr, s.where])).toEqual([
+    ["intro", null, null],
+    ["base", "acme/widgets#1", "src/base.py:1-2"],
+    ["core", "acme/widgets#2", "src/app.py:4-4"],
   ]);
+  await op("review.check_step", { walkthrough: "stack", id: "base", done: true });
+  await op("review.set_walkthrough", doc({ ...core, pr: "acme/widgets#2" }));
+  const seen = (await op("review.get", { pr: "acme/widgets#2" })).body.result.walkthroughs[0];
+  expect(seen.steps.map((s: any) => [s.id, s.done])).toEqual([
+    ["intro", 0],
+    ["base", 1],
+    ["core", 0],
+  ]);
+  expect((await op("review.list")).body.result.walkthroughs[0]).toMatchObject({ id: "stack", prs: 2, steps: 3, done: 1 });
 });
 
 test("steps found by their code report where they landed, follow it across a push, and go stale when it is gone", async () => {
   const pr = "acme/widgets#2";
-  const ambiguous = await op("review.set_walkthrough", { pr, steps: [{ id: "x", title: "X", body: "", path: "src/app.py", match: "()", lines: 1 }] });
+  const base = { id: "w", title: "W", prs: [pr] };
+  const ambiguous = await op("review.set_walkthrough", { ...base, steps: [{ id: "x", title: "X", body: "", path: "src/app.py", match: "()", lines: 1 }] });
   expect(ambiguous.body.error.message).toContain("is on lines 2, 3, 4");
   const core = { id: "core", title: "Core", body: "", path: "src/app.py", match: "renamed", end_match: "extra" };
-  const posted = (await op("review.set_walkthrough", { pr, steps: [core, { id: "gone", title: "Gone", body: "", path: "src/app.py", match: "one()", lines: 1 }] })).body.result;
+  const posted = (await op("review.set_walkthrough", { ...base, steps: [core, { id: "gone", title: "Gone", body: "", path: "src/app.py", match: "one()", lines: 1 }] })).body.result;
   expect(posted.steps[0]).toMatchObject({ where: "src/app.py:4-5", first: "renamed()", last: "extra()", changed_lines: 2, warnings: [] });
 
   // The fix drops one() and two() and adds an import, so the core step moves up a line.
@@ -163,17 +180,20 @@ test("steps found by their code report where they landed, follow it across a pus
   fake.files.set(2, [{ path: "src/app.py", old_path: null, status: "modified", additions: 3, deletions: 1, patch: "@@ -1,3 +1,5 @@\n import x\n+import y\n-old()\n+renamed()\n+extra()\n keep()" }]);
   fake.blobs.set("sha-2c", "import x\nimport y\nrenamed()\nextra()\nkeep()\n");
   await op("review.open", { pr, refresh: true });
-  const after = (await op("review.walkthrough", { pr })).body.result.steps;
+  const after = (await op("review.walkthrough", { id: "w" })).body.result.steps;
   expect(after.map((s: any) => [s.id, s.where, s.stale])).toEqual([
     ["core", "src/app.py:3-4", false],
     ["gone", "src/app.py:2-2", true],
   ]);
 
-  const fixed = (await op("review.set_step", { pr, id: "gone", match: "import y", lines: 1, after: null })).body.result.step;
+  const fixed = (await op("review.set_step", { walkthrough: "w", id: "gone", match: "import y", lines: 1, after: null })).body.result.step;
   expect(fixed).toMatchObject({ first: "import y", stale: false });
-  const steps = (await op("review.get", { pr })).body.result.steps;
-  expect(steps.map((s: any) => s.id)).toEqual(["gone", "core"]);
+  expect((await op("review.walkthrough", { id: "w", check: false })).body.result.steps.map((s: any) => s.id)).toEqual(["gone", "core"]);
 
-  await op("review.focus", { pr, step: "core" });
-  expect(events.some((e) => e.topic === "reviews" && e.data.action === "focus" && e.data.step === "core")).toBe(true);
+  // The one-PR shape from before walkthroughs spanned PRs still works.
+  expect((await op("review.set_walkthrough", { pr, steps: [core] })).body.result).toMatchObject({ id: pr, saved: true });
+  expect((await op("review.check_step", { walkthrough: pr, id: "core", done: true })).status).toBe(200);
+
+  await op("review.focus", { walkthrough: "w", step: "core" });
+  expect(events.some((e) => e.topic === "reviews" && e.data.action === "focus" && e.data.step === "core" && e.data.pr === pr)).toBe(true);
 });

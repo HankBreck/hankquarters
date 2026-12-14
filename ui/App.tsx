@@ -57,9 +57,10 @@ function Workspace({ route, setRoute }: { route: ReturnType<typeof parseRoute>; 
       route.popout
         ? undefined
         : onEvent("reviews", (event) => {
-            const d = event.data as { action?: string; pr: string; step?: string; path?: string; side?: string; line?: number; end_line?: number };
+            const d = event.data as { action?: string; pr: string; walkthrough?: string; step?: string; path?: string; side?: string; line?: number; end_line?: number };
             if (d?.action !== "focus") return;
             const q = new URLSearchParams({ pr: d.pr, n: String(Date.now()) });
+            if (d.walkthrough) q.set("walkthrough", d.walkthrough);
             if (d.step) q.set("step", d.step);
             if (d.path && d.line) {
               q.set("path", d.path);

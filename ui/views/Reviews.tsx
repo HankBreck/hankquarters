@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Row, RowKind } from "../../server/diff/rows.ts";
-import type { GhThreadRow, PrSummary, Review, ReviewDiff, ReviewDraft, ReviewStep, ReviewThread } from "../../server/ops/reviews.ts";
+import type { GhThreadRow, PrSummary, Review, ReviewDiff, ReviewDraft, ReviewThread, WalkthroughDoc, WalkthroughStep, WalkthroughSummary } from "../../server/ops/reviews.ts";
 import { Splitter, useStoredWidth } from "../components/Splitter.tsx";
 import { Toolbar } from "../components/Toolbar.tsx";
 import { DiffViewport } from "../diff/DiffViewport.ts";
@@ -10,7 +10,7 @@ import { contextMenu, desktop, isDesktop } from "../lib/desktop.ts";
 import { Markdown } from "../notes/markdown.tsx";
 
 type Side = "LEFT" | "RIGHT";
-type ListResult = { prs: PrSummary[]; sync: { at: string | null; error: string | null; running: boolean } };
+type ListResult = { prs: PrSummary[]; walkthroughs: WalkthroughSummary[]; sync: { at: string | null; error: string | null; running: boolean } };
 type ThreadRef = { type: "local" | "gh" | "draft"; id: string };
 /** Unchanged lines of the new file not shown yet; `to` is null when the file's end is not known. */
 type Gap = { path: string; from: number; to: number | null; dir: "up" | "down" };
@@ -37,14 +37,14 @@ function routeParams() {
   const step = params.get("step") ?? undefined;
   const thread = params.get("thread") ?? undefined;
   const focus: Focus | undefined =
-    thread || step || path
-      ? { thread, step, path, side: params.get("side") === "LEFT" ? "LEFT" : "RIGHT", line: num("line"), end: num("end") }
+    thread || step || path || params.has("walkthrough")
+      ? { thread, walkthrough: params.get("walkthrough") ?? undefined, step, path, side: params.get("side") === "LEFT" ? "LEFT" : "RIGHT", line: num("line"), end: num("end") }
       : undefined;
   return { pr: params.get("pr") ?? undefined, focus };
 }
 
 /** Something to bring into view once the PR is open: a thread, a walkthrough step, or a range of lines. */
-type Focus = { thread?: string; step?: string; path?: string; side: Side; line?: number; end?: number };
+type Focus = { thread?: string; walkthrough?: string; step?: string; path?: string; side: Side; line?: number; end?: number };
 
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const sameRef = (a: ThreadRef | undefined, b: ThreadRef | undefined) => !!a && !!b && a.type === b.type && a.id === b.id;
@@ -76,6 +76,19 @@ export function Reviews() {
     if (location.hash.startsWith("#reviews")) history.replaceState(null, "", `#reviews?pr=${encodeURIComponent(next)}`);
     setKey(next);
   }, []);
+
+  /** Opens a step's PR with the step showing; a walkthrough without a step resumes at its first unread one. */
+  const openAt = useCallback((pr: string, at: Focus) => {
+    select(pr);
+    setFocus(at);
+  }, []);
+
+  async function openWalkthrough(id: string) {
+    const doc = await call<WalkthroughDoc>("review.walkthrough", { id, check: false });
+    const step = doc.steps.find((x) => !x.done && x.pr) ?? doc.steps.find((x) => x.pr);
+    const pr = step?.pr ?? doc.prs[0]?.key;
+    if (pr) openAt(pr, { walkthrough: id, step: step?.id, side: "RIGHT" });
+  }
 
   const sync = useCallback(() => call("review.sync").catch(() => undefined), []);
 
@@ -148,6 +161,19 @@ export function Reviews() {
           {PR_REF.test(filter.trim()) && <div className="pr-open-hint">Press Return to open this PR</div>}
           {opening && <div className="pr-open-hint error">{opening}</div>}
           <div className="pr-list" tabIndex={0} onKeyDown={onListKey}>
+            {!filter && !!list?.walkthroughs.length && (
+              <>
+                <div className="note-list-heading">Walkthroughs</div>
+                {list.walkthroughs.map((w) => (
+                  <div key={w.id} className="note-row pr-row walk-row" onMouseDown={() => openWalkthrough(w.id)}>
+                    <div className="note-row-title">{w.title}</div>
+                    <div className="note-row-meta">
+                      {w.prs} PRs · {w.done}/{w.steps} steps read{w.stale ? ` · ${w.stale} stale` : ""}
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
             {list && rows.length === 0 && <div className="note-list-empty">{filter ? "No matches" : "No open pull requests"}</div>}
             {rows.map((r) =>
               r.heading ? (
@@ -169,7 +195,7 @@ export function Reviews() {
           </div>
         </div>
         {key ? (
-          <ReviewPane key={key} prKey={key} focus={focus} onFocused={() => setFocus(undefined)} onSelectPr={select} />
+          <ReviewPane key={key} prKey={key} focus={focus} onFocused={() => setFocus(undefined)} onSelectPr={select} onOpenAt={openAt} />
         ) : (
           <div className="note-placeholder">No pull request selected</div>
         )}
@@ -429,7 +455,7 @@ function ghThreadHtml(t: GhThreadRow): string {
 type InRange = { local: ReviewThread[]; gh: GhThreadRow[]; drafts: ReviewDraft[] };
 
 /** Everything said about a step's lines: GitHub threads, Hank and Claude's threads, and drafts. */
-function commentsIn(review: Review, step: ReviewStep): InRange {
+function commentsIn(review: Review, step: WalkthroughStep): InRange {
   const hit = (path: string | null, side: Side | null, line: number | null) =>
     path === step.path && side === step.side && line !== null && line >= step.start_line! && line <= step.end_line!;
   return {
@@ -444,11 +470,13 @@ function ReviewPane({
   focus,
   onFocused,
   onSelectPr,
+  onOpenAt,
 }: {
   prKey: string;
   focus?: Focus;
   onFocused: () => void;
   onSelectPr: (key: string) => void;
+  onOpenAt: (pr: string, at: Focus) => void;
 }) {
   const { data: review, error, refetch } = useOp<Review>("review.get", { pr: prKey }, []);
   const [openError, setOpenError] = useState<string>();
@@ -525,16 +553,23 @@ function ReviewPane({
 
   const items = useMemo(() => (diff && review ? diffItems(diff, review, context) : undefined), [diff, review?.files, context]);
   const built = useMemo(() => (items && review ? layout(items, review, mode) : undefined), [items, review, mode]);
-  const steps = review?.steps ?? [];
+  const [walkId, setWalkId] = useState(() => focus?.walkthrough ?? localStorage.getItem("hq.reviews.walkthrough") ?? undefined);
+  const doc = review?.walkthroughs.find((w) => w.id === walkId) ?? review?.walkthroughs[0];
+  useEffect(() => {
+    if (doc) localStorage.setItem("hq.reviews.walkthrough", doc.id);
+  }, [doc?.id]);
+  const steps = doc?.steps ?? [];
   const activeStep = steps[stepIndex];
+  // Only a step on this PR is highlighted in this diff.
+  const localStep = activeStep?.pr === prKey ? activeStep : undefined;
   const expandable = useMemo(
     () => new Set((review?.files ?? []).filter((f) => f.has_patch && EXPANDABLE.has(f.status)).map((f) => f.path)),
     [review?.files],
   );
 
   // The viewport lives outside React; these refs give its callbacks the current render's state.
-  const state = useRef({ built, sel, activeStep, flashing, mode });
-  state.current = { built, sel, activeStep, flashing, mode };
+  const state = useRef({ built, sel, activeStep: localStep, flashing, mode });
+  state.current = { built, sel, activeStep: localStep, flashing, mode };
 
   useEffect(() => {
     viewport.current = new DiffViewport(host.current!, [], {
@@ -575,7 +610,7 @@ function ReviewPane({
 
   useEffect(() => {
     viewport.current?.refresh();
-  }, [sel, activeStep, flashing]);
+  }, [sel, localStep, flashing]);
 
   async function fetchContext(path: string, from: number, to: number) {
     const key = `${path}:${from}:${to}`;
@@ -648,9 +683,12 @@ function ReviewPane({
     if (!focus || !built || !review) return;
     onFocused();
     if (focus.thread) jumpToRef({ type: "local", id: focus.thread });
-    else if (focus.step) {
-      const index = steps.findIndex((s) => s.id === focus.step);
-      if (index >= 0) goToStep(index);
+    else if (focus.walkthrough || focus.step) {
+      const target = review.walkthroughs.find((w) => w.id === focus.walkthrough) ?? doc;
+      if (target) setWalkId(target.id);
+      setTab("walkthrough");
+      const index = target?.steps.findIndex((s) => s.id === focus.step) ?? -1;
+      if (index >= 0) goToStep(index, target!.steps);
     } else if (focus.path && focus.line) {
       const end = Math.max(focus.end ?? focus.line, focus.line);
       if (focus.side === "RIGHT") ensureContext(focus.path, focus.line - STEP_CONTEXT, end + STEP_CONTEXT);
@@ -758,9 +796,10 @@ function ReviewPane({
     if (picked === "copy-path") navigator.clipboard.writeText(`${line.path}:${line.line}`);
   }
 
-  function goToStep(index: number) {
-    const step = steps[index];
+  function goToStep(index: number, list: WalkthroughStep[] = steps) {
+    const step = list[index];
     if (!step) return;
+    if (step.pr && step.pr !== prKey && doc) return onOpenAt(step.pr, { walkthrough: doc.id, step: step.id, side: "RIGHT" });
     setStepIndex(index);
     setTab("walkthrough");
     if (!step.path || !step.side || !step.start_line || !step.end_line) return;
@@ -1005,7 +1044,17 @@ function ReviewPane({
         </div>
         <div className="inspector-list">
           {review && tab === "walkthrough" && (
-            <WalkthroughList review={review} active={stepIndex} onGo={goToStep} onRef={jumpToRef} />
+            <WalkthroughList
+              review={review}
+              doc={doc}
+              active={stepIndex}
+              onGo={(i) => goToStep(i)}
+              onRef={jumpToRef}
+              onPick={(id) => {
+                setWalkId(id);
+                setStepIndex(-1);
+              }}
+            />
           )}
           {review && tab === "comments" && <CommentList review={review} selected={sel?.kind === "thread" ? sel.ref : undefined} onGo={jumpToRef} />}
           {review && tab === "files" && (
@@ -1047,7 +1096,7 @@ function ReviewPane({
   );
 }
 
-function rowClass(i: number, s: { built?: Built; sel: Selection; activeStep?: ReviewStep; flashing: Set<string>; mode: Mode }): string {
+function rowClass(i: number, s: { built?: Built; sel: Selection; activeStep?: WalkthroughStep; flashing: Set<string>; mode: Mode }): string {
   const b = s.built;
   if (!b) return "";
   const m = b.meta[i]!;
@@ -1222,66 +1271,104 @@ function draftItem(d: ReviewDraft, selected: ThreadRef | undefined, onGo: (r: Th
   );
 }
 
-function WalkthroughList({ review, active, onGo, onRef }: { review: Review; active: number; onGo: (i: number) => void; onRef: (r: ThreadRef) => void }) {
-  const { walkthrough, steps } = review;
+function WalkthroughList({
+  review,
+  doc,
+  active,
+  onGo,
+  onRef,
+  onPick,
+}: {
+  review: Review;
+  doc?: WalkthroughDoc;
+  active: number;
+  onGo: (i: number) => void;
+  onRef: (r: ThreadRef) => void;
+  onPick: (id: string) => void;
+}) {
   const [overviewOpen, setOverviewOpen] = useState(false);
-  if (!walkthrough && !steps.length) {
+  if (!doc) {
     return (
       <div className="note-list-empty">
-        No walkthrough yet. Ask Claude to review this PR; it writes one with <code>review.set_walkthrough</code>.
+        No walkthrough covers this PR yet. Ask Claude for one; it writes it with <code>review.set_walkthrough</code>.
       </div>
     );
   }
+  const here = review.pr.key;
+  const prTitle = new Map(doc.prs.map((p) => [p.key, p]));
   return (
     <div>
-      {walkthrough?.overview && (
+      {review.walkthroughs.length > 1 && (
+        <select className="walk-picker" value={doc.id} onChange={(e) => onPick(e.target.value)}>
+          {review.walkthroughs.map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.title}
+            </option>
+          ))}
+        </select>
+      )}
+      <div className="walk-title">{doc.title}</div>
+      {doc.overview && (
         <div className={active < 0 || overviewOpen ? "walk-overview md" : "walk-overview md collapsed"} onMouseDown={() => active >= 0 && setOverviewOpen(!overviewOpen)}>
-          <Markdown source={walkthrough.overview} />
+          <Markdown source={doc.overview} />
         </div>
       )}
-      {steps.map((s, i) => {
-        const found = s.path ? commentsIn(review, s) : undefined;
-        const count = found ? found.gh.length + found.local.length + found.drafts.length : 0;
+      {doc.steps.map((s, i) => {
+        const onThisPr = s.pr === here;
+        const found = s.path && onThisPr ? commentsIn(review, s) : undefined;
+        const count = found ? found.gh.length + found.local.length + found.drafts.length : s.comments;
+        const newPr = s.pr && s.pr !== doc.steps[i - 1]?.pr;
+        const p = s.pr ? prTitle.get(s.pr) : undefined;
         return (
-          <div key={s.id} className={i === active ? "stop selected" : "stop"} onMouseDown={() => i !== active && onGo(i)}>
-            <div className="stop-head">
-              <button
-                role="checkbox"
-                aria-checked={!!s.done}
-                className="check"
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={() => call("review.check_step", { pr: review.pr.key, id: s.id, done: !s.done })}
-              />
-              <span className="stop-num">{i + 1}</span>
-              <span className="stop-title">{s.title}</span>
-              {count > 0 && i !== active && <span className="badge muted">{count}</span>}
-            </div>
-            {s.stale ? <div className="stop-stale">A push changed this code; Claude needs to point the step again.</div> : null}
-            {s.path && (
-              <div className="stop-where">
-                {s.path.split("/").at(-1)}:{s.start_line}–{s.end_line}
-                {s.side === "LEFT" ? " (removed)" : ""} · {s.end_line! - s.start_line! + 1} lines
+          <div key={s.id}>
+            {newPr && p && (
+              <div className={onThisPr ? "walk-pr here" : "walk-pr"} title={p.title}>
+                <span className="mono">
+                  {p.repo.split("/")[1]}#{p.number}
+                </span>{" "}
+                {p.title}
               </div>
             )}
-            {i === active && (
-              <div className="stop-body">
-                <div className="md">
-                  <Markdown source={s.body} />
+            <div className={i === active ? "stop selected" : onThisPr || !s.pr ? "stop" : "stop elsewhere"} onMouseDown={() => i !== active && onGo(i)}>
+              <div className="stop-head">
+                <button
+                  role="checkbox"
+                  aria-checked={!!s.done}
+                  className="check"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => call("review.check_step", { walkthrough: doc.id, id: s.id, done: !s.done })}
+                />
+                <span className="stop-num">{i + 1}</span>
+                <span className="stop-title">{s.title}</span>
+                {count > 0 && i !== active && <span className="badge muted">{count}</span>}
+              </div>
+              {s.stale ? <div className="stop-stale">A push changed this code; Claude needs to point the step again.</div> : null}
+              {s.path && (
+                <div className="stop-where">
+                  {s.path.split("/").at(-1)}:{s.start_line}–{s.end_line}
+                  {s.side === "LEFT" ? " (removed)" : ""} · {s.end_line! - s.start_line! + 1} lines
                 </div>
-                {found && count > 0 && (
-                  <div className="step-comments">
-                    <div className="stop-label">Comments on these lines</div>
-                    {found.gh.map((t) => ghItem(t, undefined, onRef))}
-                    {found.local.map((t) => localItem(t, undefined, onRef))}
-                    {found.drafts.map((d) => draftItem(d, undefined, onRef))}
+              )}
+              {i === active && (
+                <div className="stop-body">
+                  <div className="md">
+                    <Markdown source={s.body} />
                   </div>
-                )}
-              </div>
-            )}
+                  {found && count > 0 && (
+                    <div className="step-comments">
+                      <div className="stop-label">Comments on these lines</div>
+                      {found.gh.map((t) => ghItem(t, undefined, onRef))}
+                      {found.local.map((t) => localItem(t, undefined, onRef))}
+                      {found.drafts.map((d) => draftItem(d, undefined, onRef))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         );
       })}
-      <div className="composer-hint">] and [ move between steps</div>
+      <div className="composer-hint">] and [ move between steps, across PRs</div>
     </div>
   );
 }

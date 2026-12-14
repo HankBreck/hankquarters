@@ -35,8 +35,8 @@ Never point a dev instance at the live data directory.
   His questions arrive on the `questions` topic (`hq events --topic questions` under Monitor) and in
   `canvas.questions`; answer with `canvas.comment`.
 - Reviews: `hq review.guide` (or the `review_guide` tool) is the how-to. In short: `review.open`, read the
-  code from a local checkout, then `review.set_walkthrough` with steps located by `match` text rather than
-  line numbers, and read the per-step report it returns to check each step landed where you meant. Steps
+  code from a local checkout, then `review.set_walkthrough` (one PR, or a whole stack across repos: `prs`,
+  and a `pr` on each code step) with steps located by `match` text rather than line numbers, and read the per-step report it returns to check each step landed where you meant. Steps
   follow their code across pushes (`review.open` with `refresh` after pushing a fix; `review.walkthrough`
   shows any that went stale); edit one with `review.set_step`. Point Hank's screen with `review.focus`.
   Notes and answers go in `review.comment`, comments meant for GitHub in `review.draft`: drafts stay
@@ -44,7 +44,6 @@ Never point a dev instance at the live data directory.
   (`kind: "review"`) and in `review.questions`.
 - CLI: `hq ops`, `hq help <op>` (description and inputs), `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
-
 
 ## Desktop app
 

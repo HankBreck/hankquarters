@@ -75,21 +75,6 @@ export type ReviewDraft = {
   created_at: string;
 };
 
-export type ReviewStep = {
-  id: string;
-  /** 1 when a push changed the code so much the step's lines could not be found again. */
-  stale?: number;
-  title: string;
-  body: string;
-  path: string | null;
-  side: Side | null;
-  start_line: number | null;
-  end_line: number | null;
-  done: number;
-};
-
-export type Walkthrough = { overview: string; updated_at: string };
-
 export type Review = {
   pr: PrSummary & { body: string };
   viewer: string;
@@ -97,8 +82,8 @@ export type Review = {
   gh_threads: GhThreadRow[];
   threads: ReviewThread[];
   drafts: ReviewDraft[];
-  walkthrough: Walkthrough | null;
-  steps: ReviewStep[];
+  /** Walkthroughs that cover this PR, each with all its steps, on any PR. */
+  walkthroughs: WalkthroughDoc[];
   /** Open PRs in the same stack, bottom first, including this one. */
   stack: { key: string; number: number; title: string }[];
 };
@@ -382,11 +367,8 @@ function readReview(ctx: OpContext, key: string, viewer: string): Review {
       "SELECT id, path, side, line, start_line, body, author, outdated, created_at FROM review_drafts WHERE pr = ? AND submitted_at IS NULL ORDER BY id",
     )
     .all(key);
-  const steps = db
-    .query<ReviewStep, [string]>("SELECT id, title, body, path, side, start_line, end_line, done, stale FROM review_steps WHERE pr = ? ORDER BY position")
-    .all(key);
-  const walkthrough = db.query<Walkthrough, [string]>("SELECT overview, updated_at FROM review_walkthroughs WHERE pr = ?").get(key);
-  return { pr, viewer, files, gh_threads, threads, drafts, walkthrough, steps, stack: stackOf(db, pr) };
+  const walkthroughs = listWalkthroughs(db, key).map((w) => readWalkthrough(db, w.id));
+  return { pr, viewer, files, gh_threads, threads, drafts, walkthroughs, stack: stackOf(db, pr) };
 }
 
 function threadPr(db: Database, thread: number) {
@@ -430,7 +412,7 @@ export const reviewList = defineOp({
     const prs = db
       .query<PrSummary, [string]>(`${SUMMARY_SQL} WHERE p.state = 'OPEN' OR p.opened_at > ? ORDER BY p.gh_updated_at DESC`)
       .all(new Date(Date.now() - 14 * 86_400_000).toISOString());
-    return { prs, sync: { at: state.at ?? null, error: state.error ?? null, running: !!state.running } };
+    return { prs, walkthroughs: listWalkthroughs(db), sync: { at: state.at ?? null, error: state.error ?? null, running: !!state.running } };
   },
 });
 
@@ -484,7 +466,7 @@ export const reviewContext = defineOp({
 });
 
 const StepTarget = {
-  path: z.string().optional().describe("A changed file. Leave out for a prose step."),
+  path: z.string().optional().describe("A changed file of the step's PR. Leave out for a prose step."),
   side: z.enum(["LEFT", "RIGHT"]).optional().describe("RIGHT (default) is the new file; LEFT is removed code."),
   start_line: z.number().int().positive().optional().describe("First line. With `match`, only picks the occurrence nearest it."),
   end_line: z.number().int().positive().optional(),
@@ -492,8 +474,12 @@ const StepTarget = {
   end_match: z.string().min(1).optional().describe("Text on the range's last line, searched from the first line down."),
   lines: z.number().int().positive().max(2000).optional().describe("Length of the range, instead of end_line or end_match."),
 };
+const StepId = z.string().regex(/^[\w.-]{1,64}$/);
+// One-PR walkthroughs are named by their PR's key, so ids allow "owner/repo#123".
+const WalkthroughId = z.string().regex(/^[\w.#/-]{1,100}$/).describe('A short slug naming the walkthrough, e.g. "scorecard-1.8".');
 const StepInput = z.object({
-  id: z.string().regex(/^[\w.-]{1,64}$/),
+  id: StepId,
+  pr: PrRef.optional().describe("The PR the step is on. Defaults to the walkthrough's only PR; leave out on a prose step about the whole walkthrough."),
   title: z.string().min(1).max(200),
   body: z.string().max(20_000).describe("Markdown: why this code matters, what it does, what to look for."),
   ...StepTarget,
@@ -570,10 +556,11 @@ function findAgain(file: SideLines, text: string, oldStart: number): { start: nu
   return undefined;
 }
 
-type StepRow = ReviewStep & { anchor_text: string | null; sha: string | null };
+type StepRow = WalkthroughStep & { anchor_text: string | null; sha: string | null };
 
 export type StepReport = {
   id: string;
+  pr: string | null;
   title: string;
   where: string | null;
   first: string | null;
@@ -584,229 +571,382 @@ export type StepReport = {
   warnings: string[];
 };
 
+function commentCount(db: Database, pr: string, path: string, side: Side, lo: number, hi: number) {
+  const inRange = (table: string, extra = "") =>
+    db.query<{ n: number }, [string, string, string, number, number]>(`SELECT count(*) AS n FROM ${table} WHERE pr = ? AND path = ? AND side = ? AND line BETWEEN ? AND ? AND outdated = 0${extra}`).get(pr, path, side, lo, hi)!.n;
+  return inRange("pr_gh_threads") + inRange("review_threads") + inRange("review_drafts", " AND submitted_at IS NULL");
+}
+
 /** What Claude needs to check a step landed where it meant: the first and last lines of code, and anything odd. */
-function reportStep(db: Database, pr: string, s: ReviewStep & { stale?: number }, file?: SideLines): StepReport {
-  const base = { id: s.id, title: s.title, stale: !!s.stale };
-  if (!s.path || !s.side || !s.start_line || !s.end_line) return { ...base, where: null, first: null, last: null, changed_lines: 0, comments: 0, warnings: [] };
+function reportStep(db: Database, s: Omit<WalkthroughStep, "comments" | "done">, file?: SideLines): StepReport {
+  const base = { id: s.id, pr: s.pr, title: s.title, stale: !!s.stale };
+  if (!s.pr || !s.path || !s.side || !s.start_line || !s.end_line) return { ...base, where: null, first: null, last: null, changed_lines: 0, comments: 0, warnings: [] };
   const { start_line: lo, end_line: hi, path, side } = s;
   const clip = (t: string | undefined) => (t === undefined ? null : t.length > 140 ? `${t.slice(0, 140)}…` : t);
   let changed = 0;
   for (let n = lo; n <= hi; n++) if (file?.changed.has(n)) changed++;
-  const inRange = (table: string, extra = "") =>
-    db.query<{ n: number }, [string, string, string, number, number]>(`SELECT count(*) AS n FROM ${table} WHERE pr = ? AND path = ? AND side = ? AND line BETWEEN ? AND ? AND outdated = 0${extra}`).get(pr, path, side, lo, hi)!.n;
-  const comments = inRange("pr_gh_threads") + inRange("review_threads") + inRange("review_drafts", " AND submitted_at IS NULL");
   const warnings: string[] = [];
   if (s.stale) warnings.push("a push changed this code and the step's lines could not be found again; set the step again");
   if (file && changed === 0) warnings.push("no changed lines in this range; check it is the code you meant");
   if (hi - lo + 1 > 200) warnings.push(`${hi - lo + 1} lines is a lot to read in one step; consider splitting it`);
-  return { ...base, where: `${path}:${lo}-${hi}${side === "LEFT" ? " (removed)" : ""}`, first: clip(file?.lines.get(lo)), last: clip(file?.lines.get(hi)), changed_lines: changed, comments, warnings };
+  return { ...base, where: `${path}:${lo}-${hi}${side === "LEFT" ? " (removed)" : ""}`, first: clip(file?.lines.get(lo)), last: clip(file?.lines.get(hi)), changed_lines: changed, comments: commentCount(db, s.pr, path, side, lo, hi), warnings };
 }
 
-type Resolved = { input: StepInput; start: number | null; end: number | null; side: Side | null; anchor: string | null; file?: SideLines };
+const headOf = (db: Database, pr: string) => {
+  const row = summary(db, pr);
+  return row.synced_sha ?? row.head_sha;
+};
 
-async function resolveSteps(ctx: OpContext, pr: string, steps: StepInput[]): Promise<Resolved[]> {
-  const row = summary(ctx.db, pr);
-  const sha = row.synced_sha ?? row.head_sha;
-  const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
+/** Fetches any of these PRs whose files the reviewer doesn't have at their current head. */
+async function ensureSynced(ctx: OpContext, prs: string[]) {
+  const need: string[] = [];
+  for (const pr of new Set(prs)) {
+    const row = ctx.db.query<{ synced_sha: string | null; head_sha: string }, [string]>("SELECT synced_sha, head_sha FROM prs WHERE key = ?").get(pr);
+    if (!row || row.synced_sha !== row.head_sha) need.push(pr);
+  }
+  for (let i = 0; i < need.length; i += 6) {
+    await Promise.all(need.slice(i, i + 6).map((pr) => syncDetail(ctx, pr.split("#")[0]!, Number(pr.split("#")[1]))));
+  }
+}
+
+type Resolved = { input: StepInput; pr: string | null; start: number | null; end: number | null; side: Side | null; anchor: string | null; sha: string | null; file?: SideLines };
+
+async function resolveSteps(ctx: OpContext, prs: string[], steps: StepInput[]): Promise<Resolved[]> {
+  const files = new Map<string, Map<string, FileRow>>();
+  const filesOf = (pr: string) => files.get(pr) ?? files.set(pr, new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]))).get(pr)!;
   const loaded = new Map<string, Promise<SideLines>>();
   return Promise.all(
     steps.map(async (s): Promise<Resolved> => {
+      const pr = s.pr ?? (prs.length === 1 ? prs[0]! : null);
+      if (pr && !prs.includes(pr)) throw new OpError("invalid_input", `step ${s.id}: ${pr} is not one of the walkthrough's PRs`);
       if (s.path === undefined) {
         if (s.match ?? s.start_line ?? s.end_line ?? s.end_match ?? s.lines) throw new OpError("invalid_input", `step ${s.id}: a line range needs a path`);
-        return { input: s, start: null, end: null, side: null, anchor: null };
+        return { input: s, pr, start: null, end: null, side: null, anchor: null, sha: null };
       }
+      if (!pr) throw new OpError("invalid_input", `step ${s.id}: say which PR ${s.path} is in`);
       const side = s.side ?? "RIGHT";
-      const file = files.get(s.path);
+      const file = filesOf(pr).get(s.path);
       if (!file) throw new OpError("invalid_input", `step ${s.id}: ${s.path} is not changed in ${pr}; steps can point only at changed files`);
       if (side === "LEFT" && file.status === "added") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is new, so it has no LEFT side`);
       if (side === "RIGHT" && file.status === "removed") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is deleted, so use side LEFT`);
-      const k = `${side}:${s.path}`;
+      const sha = headOf(ctx.db, pr);
+      const k = `${pr}:${side}:${s.path}`;
       if (!loaded.has(k)) loaded.set(k, sideLines(ctx, pr, file, side, sha));
       const lines = await loaded.get(k)!;
       const { start, end } = resolveRange(s.id, lines, { ...s, side });
-      return { input: s, start, end, side, anchor: textOf(lines, start, end), file: lines };
+      return { input: s, pr, start, end, side, anchor: textOf(lines, start, end), sha, file: lines };
     }),
   );
 }
 
-function writeStep(db: Database, pr: string, r: Resolved, position: number, done: boolean, sha: string) {
+const asStep = (r: Resolved, stale = 0) => ({
+  id: r.input.id,
+  pr: r.pr,
+  title: r.input.title,
+  body: r.input.body,
+  path: r.input.path ?? null,
+  side: r.side,
+  start_line: r.start,
+  end_line: r.end,
+  stale,
+});
+
+function writeStep(db: Database, walkthrough: string, r: Resolved, position: number, done: boolean) {
   db.run(
-    "INSERT OR REPLACE INTO review_steps (pr, id, position, title, body, path, side, start_line, end_line, done, anchor_text, sha, stale) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-    [pr, r.input.id, position, r.input.title, r.input.body, r.input.path ?? null, r.side, r.start, r.end, done ? 1 : 0, r.anchor, r.anchor === null ? null : sha],
+    "INSERT OR REPLACE INTO walkthrough_steps (walkthrough, id, position, pr, title, body, path, side, start_line, end_line, done, anchor_text, sha, stale) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    [walkthrough, r.input.id, position, r.pr, r.input.title, r.input.body, r.input.path ?? null, r.side, r.start, r.end, done ? 1 : 0, r.anchor, r.sha],
   );
 }
 
-const stepRows = (db: Database, pr: string) =>
-  db.query<StepRow, [string]>("SELECT id, title, body, path, side, start_line, end_line, done, stale, anchor_text, sha FROM review_steps WHERE pr = ? ORDER BY position").all(pr);
+const STEP_COLUMNS = "id, pr, title, body, path, side, start_line, end_line, done, stale";
+const stepRows = (db: Database, walkthrough: string) =>
+  db.query<StepRow, [string]>(`SELECT ${STEP_COLUMNS}, anchor_text, sha, 0 AS comments FROM walkthrough_steps WHERE walkthrough = ? ORDER BY position`).all(walkthrough);
 
-/** Moves each step onto a new head by finding its code again; steps whose code is gone are marked stale. */
+function walkthroughExists(db: Database, id: string) {
+  const row = db.query<{ title: string }, [string]>("SELECT title FROM walkthroughs WHERE id = ?").get(id);
+  if (!row) throw new OpError("not_found", `no walkthrough ${id}; review.walkthroughs lists them`);
+  return row;
+}
+
+/** Moves every step on this PR onto its new head by finding its code again; steps whose code is gone are marked stale. */
 async function reanchorSteps(ctx: OpContext, pr: string, sha: string) {
   const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
-  const moves: { id: string; start: number; end: number; text: string }[] = [];
-  const lost: string[] = [];
-  for (const s of stepRows(ctx.db, pr)) {
-    if (!s.path || !s.side || !s.start_line || s.anchor_text === null || s.sha === sha || s.stale) continue;
-    const file = files.get(s.path);
-    const lines = file && !(s.side === "RIGHT" && file.status === "removed") ? await sideLines(ctx, pr, file, s.side, sha).catch(() => undefined) : undefined;
-    const at = lines && findAgain(lines, s.anchor_text, s.start_line);
-    if (at && lines) moves.push({ id: s.id, ...at, text: textOf(lines, at.start, at.end) });
-    else lost.push(s.id);
+  const rows = ctx.db
+    .query<StepRow & { walkthrough: string }, [string, string]>(
+      `SELECT walkthrough, ${STEP_COLUMNS}, anchor_text, sha FROM walkthrough_steps WHERE pr = ? AND path IS NOT NULL AND stale = 0 AND anchor_text IS NOT NULL AND coalesce(sha, '') != ?`,
+    )
+    .all(pr, sha);
+  const moves: { w: string; id: string; start: number; end: number; text: string }[] = [];
+  const lost: { w: string; id: string }[] = [];
+  for (const s of rows) {
+    const file = files.get(s.path!);
+    const lines = file && !(s.side === "RIGHT" && file.status === "removed") ? await sideLines(ctx, pr, file, s.side!, sha).catch(() => undefined) : undefined;
+    const at = lines && findAgain(lines, s.anchor_text!, s.start_line!);
+    if (at && lines) moves.push({ w: s.walkthrough, id: s.id, ...at, text: textOf(lines, at.start, at.end) });
+    else lost.push({ w: s.walkthrough, id: s.id });
   }
   ctx.db.transaction(() => {
-    for (const m of moves) ctx.db.run("UPDATE review_steps SET start_line = ?, end_line = ?, anchor_text = ?, sha = ? WHERE pr = ? AND id = ?", [m.start, m.end, m.text, sha, pr, m.id]);
-    for (const id of lost) ctx.db.run("UPDATE review_steps SET stale = 1, sha = ? WHERE pr = ? AND id = ?", [sha, pr, id]);
+    for (const m of moves) ctx.db.run("UPDATE walkthrough_steps SET start_line = ?, end_line = ?, anchor_text = ?, sha = ? WHERE walkthrough = ? AND id = ?", [m.start, m.end, m.text, sha, m.w, m.id]);
+    for (const l of lost) ctx.db.run("UPDATE walkthrough_steps SET stale = 1, sha = ? WHERE walkthrough = ? AND id = ?", [sha, l.w, l.id]);
   })();
+  for (const w of new Set([...moves, ...lost].map((x) => x.w))) ctx.emit("reviews", { walkthrough: w, action: "walkthrough" });
 }
 
-async function walkthroughReport(ctx: OpContext, pr: string) {
-  const row = summary(ctx.db, pr);
-  const sha = row.synced_sha ?? row.head_sha;
-  const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
-  const steps = stepRows(ctx.db, pr);
+export type WalkthroughStep = {
+  id: string;
+  /** null for a prose step about the whole walkthrough. */
+  pr: string | null;
+  title: string;
+  body: string;
+  path: string | null;
+  side: Side | null;
+  start_line: number | null;
+  end_line: number | null;
+  done: number;
+  /** 1 when a push changed the code so much the step's lines could not be found again. */
+  stale: number;
+  /** Open comments of any kind on the step's lines. */
+  comments: number;
+};
+
+export type WalkthroughDoc = {
+  id: string;
+  title: string;
+  overview: string;
+  updated_at: string;
+  prs: { key: string; repo: string; number: number; title: string }[];
+  steps: WalkthroughStep[];
+};
+
+export type WalkthroughSummary = { id: string; title: string; updated_at: string; prs: number; steps: number; done: number; stale: number };
+
+function readWalkthrough(db: Database, id: string): WalkthroughDoc {
+  const head = db.query<{ title: string; overview: string; updated_at: string }, [string]>("SELECT title, overview, updated_at FROM walkthroughs WHERE id = ?").get(id)!;
+  const prs = db
+    .query<{ key: string; repo: string; number: number; title: string }, [string]>(
+      "SELECT p.key, p.repo, p.number, p.title FROM walkthrough_prs w JOIN prs p ON p.key = w.pr WHERE w.walkthrough = ? ORDER BY w.position",
+    )
+    .all(id);
+  const steps = stepRows(db, id).map(({ anchor_text: _, sha: __, ...s }) => ({
+    ...s,
+    comments: s.pr && s.path && s.side && s.start_line && s.end_line ? commentCount(db, s.pr, s.path, s.side, s.start_line, s.end_line) : 0,
+  }));
+  return { id, ...head, prs, steps };
+}
+
+function listWalkthroughs(db: Database, pr?: string): WalkthroughSummary[] {
+  return db
+    .query<WalkthroughSummary, [string | null]>(
+      `SELECT w.id, w.title, w.updated_at,
+              (SELECT count(*) FROM walkthrough_prs p WHERE p.walkthrough = w.id) AS prs,
+              (SELECT count(*) FROM walkthrough_steps s WHERE s.walkthrough = w.id) AS steps,
+              (SELECT count(*) FROM walkthrough_steps s WHERE s.walkthrough = w.id AND s.done = 1) AS done,
+              (SELECT count(*) FROM walkthrough_steps s WHERE s.walkthrough = w.id AND s.stale = 1) AS stale
+       FROM walkthroughs w
+       WHERE ?1 IS NULL OR w.id IN (SELECT walkthrough FROM walkthrough_prs WHERE pr = ?1)
+       ORDER BY w.updated_at DESC`,
+    )
+    .all(pr ?? null);
+}
+
+async function walkthroughReport(ctx: OpContext, id: string) {
+  const doc = readWalkthrough(ctx.db, id);
   const reports = await Promise.all(
-    steps.map(async (s) => {
-      const file = s.path ? files.get(s.path) : undefined;
-      const lines = file && s.side ? await sideLines(ctx, pr, file, s.side, sha).catch(() => undefined) : undefined;
-      return reportStep(ctx.db, pr, s, lines);
+    stepRows(ctx.db, id).map(async (s) => {
+      const file = s.pr && s.path ? fileRows(ctx.db, s.pr).find((f) => f.path === s.path) : undefined;
+      const lines = file && s.side ? await sideLines(ctx, s.pr!, file, s.side, headOf(ctx.db, s.pr!)).catch(() => undefined) : undefined;
+      return reportStep(ctx.db, s, lines);
     }),
   );
-  const overview = ctx.db.query<Walkthrough, [string]>("SELECT overview, updated_at FROM review_walkthroughs WHERE pr = ?").get(pr);
-  return { pr, sha, url: `hq://reviews?pr=${encodeURIComponent(pr)}`, overview: overview?.overview ?? null, steps: reports };
+  return { id, title: doc.title, prs: doc.prs.map((p) => p.key), overview: doc.overview, steps: reports };
 }
 
 export const reviewSetWalkthrough = defineOp({
   name: "review.set_walkthrough",
   description:
-    "Write the guided walkthrough Hank reads in the reviewer: a markdown overview, then steps in reading order. A code step names a changed file and a range, best given by `match` (text on its first line) plus `end_match` or `lines`, so you never count lines; `start_line`/`end_line` also work. Hank sees the range highlighted with the code around it and every comment on it. Steps follow their code across pushes. Returns a report per step (first and last line of code it landed on, changed lines, comments, warnings): read it to check each step is where you meant. `dry_run` checks without saving. Replaces the whole walkthrough; steps that keep their id keep Hank's done tick. For one step use review.set_step. See review.guide.",
-  input: z.object({ pr: PrRef, overview: z.string().max(40_000).default(""), steps: z.array(StepInput).max(80), dry_run: z.boolean().default(false), notify: Notify }),
-  handler: async (ctx, { pr, overview, steps, dry_run, notify }) => {
+    "Write a guided walkthrough Hank reads in the reviewer: a markdown overview, then steps in reading order. One walkthrough can cover a single PR or a whole stack across repos; list them in `prs`, and give each code step its `pr`. A code step names a changed file and a range, best given by `match` (text on its first line) plus `end_match` or `lines`, so you never count lines; `start_line`/`end_line` also work. Hank sees the range highlighted with the code around it and every comment on it. Steps follow their code across pushes. Returns a report per step (first and last line of code it landed on, changed lines, comments, warnings): read it to check each step is where you meant. `dry_run` checks without saving. Replaces the whole walkthrough; steps that keep their id keep Hank's done tick. For one step use review.set_step. See review.guide.",
+  input: z.object({
+    id: WalkthroughId.optional(),
+    title: z.string().min(1).max(200).optional(),
+    prs: z.array(PrRef).min(1).max(80).optional().describe("The PRs covered, in reading order (e.g. a stack, bottom first)."),
+    pr: PrRef.optional().describe("Shorthand for a walkthrough of one PR: id and prs become this PR, and title its title."),
+    overview: z.string().max(40_000).default(""),
+    steps: z.array(StepInput).max(300),
+    dry_run: z.boolean().default(false),
+    notify: Notify,
+  }),
+  handler: async (ctx, input) => {
+    const { overview, steps, dry_run, notify } = input;
+    const prs = input.prs ?? (input.pr ? [input.pr] : undefined);
+    const id = input.id ?? input.pr;
+    if (!prs || !id) throw new OpError("invalid_input", "give id, title and prs (or pr, for a walkthrough of one PR)");
+    if (input.pr) await ensureSynced(ctx, [input.pr]);
+    const title = input.title ?? (input.pr ? summary(ctx.db, input.pr).title : undefined);
+    if (!title) throw new OpError("invalid_input", "a walkthrough needs a title");
     const ids = new Set<string>();
     for (const s of steps) {
       if (ids.has(s.id)) throw new OpError("invalid_input", `duplicate step id ${s.id}`);
       ids.add(s.id);
     }
-    const resolved = await resolveSteps(ctx, pr, steps);
-    const reports = resolved.map((r) => reportStep(ctx.db, pr, { ...r.input, path: r.input.path ?? null, side: r.side, start_line: r.start, end_line: r.end, done: 0 }, r.file));
-    if (dry_run) return { pr, saved: false, steps: reports };
-    const row = summary(ctx.db, pr);
+    const order = [...new Set(prs)];
+    await ensureSynced(ctx, order);
+    const resolved = await resolveSteps(ctx, order, steps);
+    const reports = resolved.map((r) => reportStep(ctx.db, asStep(r), r.file));
+    if (dry_run) return { id, saved: false, steps: reports };
     ctx.db.transaction(() => {
-      const done = new Set(ctx.db.query<{ id: string }, [string]>("SELECT id FROM review_steps WHERE pr = ? AND done = 1").all(pr).map((r) => r.id));
-      ctx.db.run("DELETE FROM review_steps WHERE pr = ?", [pr]);
-      resolved.forEach((r, i) => writeStep(ctx.db, pr, r, i, done.has(r.input.id), row.synced_sha ?? row.head_sha));
+      const done = new Set(ctx.db.query<{ id: string }, [string]>("SELECT id FROM walkthrough_steps WHERE walkthrough = ? AND done = 1").all(id).map((r) => r.id));
+      ctx.db.run("DELETE FROM walkthrough_steps WHERE walkthrough = ?", [id]);
+      ctx.db.run("DELETE FROM walkthrough_prs WHERE walkthrough = ?", [id]);
       ctx.db.run(
-        "INSERT INTO review_walkthroughs (pr, overview, updated_at) VALUES (?, ?, ?) ON CONFLICT (pr) DO UPDATE SET overview = excluded.overview, updated_at = excluded.updated_at",
-        [pr, overview, now()],
+        "INSERT INTO walkthroughs (id, title, overview, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title, overview = excluded.overview, updated_at = excluded.updated_at",
+        [id, title, overview, now()],
       );
+      order.forEach((pr, i) => ctx.db.run("INSERT INTO walkthrough_prs (walkthrough, pr, position) VALUES (?, ?, ?)", [id, pr, i]));
+      resolved.forEach((r, i) => writeStep(ctx.db, id, r, i, done.has(r.input.id)));
     })();
-    ctx.emit("reviews", { pr, action: "walkthrough" });
-    if (notify) ctx.emit("notify", { title: row.title, body: notify, route: `reviews?pr=${encodeURIComponent(pr)}` });
-    return { pr, saved: true, steps: reports };
+    ctx.emit("reviews", { walkthrough: id, action: "walkthrough" });
+    if (notify) ctx.emit("notify", { title, body: notify, route: `reviews?pr=${encodeURIComponent(order[0]!)}&walkthrough=${encodeURIComponent(id)}` });
+    return { id, saved: true, steps: reports };
   },
 });
 
 export const reviewSetStep = defineOp({
   name: "review.set_step",
   description:
-    "Add or change one walkthrough step without resending the rest. Give only the fields to change; a new target (match, lines, path...) replaces the old one. `after` moves it after that step id (null puts it first); a new step goes last by default. Returns the step's report.",
+    "Add or change one walkthrough step without resending the rest. Give only the fields to change; a new target (match, lines, path...) replaces the old one, on the same PR unless you give `pr`. `after` moves it after that step id (null puts it first); a new step goes last by default. Returns the step's report.",
   input: z.object({
-    pr: PrRef,
-    id: z.string().regex(/^[\w.-]{1,64}$/),
+    walkthrough: WalkthroughId.optional().describe("Defaults to the one-PR walkthrough of `pr`."),
+    id: StepId,
+    pr: PrRef.optional(),
     title: z.string().min(1).max(200).optional(),
     body: z.string().max(20_000).optional(),
     ...StepTarget,
     after: z.string().nullable().optional(),
     dry_run: z.boolean().default(false),
   }),
-  handler: async (ctx, { pr, id, title, body, after, dry_run, ...target }) => {
-    const rows = stepRows(ctx.db, pr);
+  handler: async (ctx, { walkthrough: given, id, pr, title, body, after, dry_run, ...target }) => {
+    const walkthrough = given ?? pr;
+    if (!walkthrough) throw new OpError("invalid_input", "give the step's walkthrough");
+    walkthroughExists(ctx.db, walkthrough);
+    const rows = stepRows(ctx.db, walkthrough);
     const old = rows.find((r) => r.id === id);
     if (!old && (title === undefined || body === undefined)) throw new OpError("invalid_input", `step ${id} is new, so it needs a title and body`);
     if (after && !rows.some((r) => r.id === after)) throw new OpError("not_found", `no step ${after} to put ${id} after`);
-    const retarget = Object.values(target).some((v) => v !== undefined);
-    const keep: Target = old?.path
-      ? { path: old.path, side: old.side ?? undefined, start_line: old.start_line ?? undefined, end_line: old.end_line ?? undefined }
-      : {};
+    const retarget = pr !== undefined || Object.values(target).some((v) => v !== undefined);
+    const keep: Target = old?.path ? { path: old.path, side: old.side ?? undefined, start_line: old.start_line ?? undefined, end_line: old.end_line ?? undefined } : {};
     // A new range on the same file needn't repeat the path.
-    const moved = retarget ? { ...target, path: target.path ?? keep.path, side: target.side ?? (target.path ? undefined : keep.side) } : keep;
-    const input: StepInput = { id, title: title ?? old!.title, body: body ?? old!.body, ...moved };
-    const [r] = await resolveSteps(ctx, pr, [input]);
+    const moved = retarget ? { ...target, path: target.path ?? (pr && pr !== old?.pr ? undefined : keep.path), side: target.side ?? (target.path ? undefined : keep.side) } : keep;
+    const stepPr = pr ?? old?.pr ?? undefined;
+    const input: StepInput = { id, pr: stepPr, title: title ?? old!.title, body: body ?? old!.body, ...moved };
+    const prs = ctx.db.query<{ pr: string }, [string]>("SELECT pr FROM walkthrough_prs WHERE walkthrough = ? ORDER BY position").all(walkthrough).map((r) => r.pr);
+    if (stepPr && !prs.includes(stepPr)) {
+      await ensureSynced(ctx, [stepPr]);
+      prs.push(stepPr);
+    }
+    const [r] = await resolveSteps(ctx, prs, [input]);
     // An untouched target keeps its anchor, so a stale step stays flagged until Claude points it somewhere.
-    const report = reportStep(ctx.db, pr, { ...input, path: input.path ?? null, side: r!.side, start_line: r!.start, end_line: r!.end, done: 0, stale: retarget ? 0 : old?.stale }, r!.file);
-    if (dry_run) return { pr, saved: false, step: report };
-    const sha = summary(ctx.db, pr).synced_sha ?? summary(ctx.db, pr).head_sha;
+    const report = reportStep(ctx.db, asStep(r!, retarget ? 0 : (old?.stale ?? 0)), r!.file);
+    if (dry_run) return { walkthrough, saved: false, step: report };
     ctx.db.transaction(() => {
+      if (stepPr) ctx.db.run("INSERT OR IGNORE INTO walkthrough_prs (walkthrough, pr, position) VALUES (?, ?, ?)", [walkthrough, stepPr, prs.length - 1]);
       const order = rows.map((x) => x.id).filter((x) => x !== id);
       const at = after === undefined ? (old ? rows.findIndex((x) => x.id === id) : order.length) : after === null ? 0 : order.indexOf(after) + 1;
       order.splice(at, 0, id);
-      if (retarget || !old) writeStep(ctx.db, pr, r!, at, !!old?.done, sha);
-      else ctx.db.run("UPDATE review_steps SET title = ?, body = ? WHERE pr = ? AND id = ?", [input.title, input.body, pr, id]);
-      order.forEach((x, i) => ctx.db.run("UPDATE review_steps SET position = ? WHERE pr = ? AND id = ?", [i, pr, x]));
+      if (retarget || !old) writeStep(ctx.db, walkthrough, r!, at, !!old?.done);
+      else ctx.db.run("UPDATE walkthrough_steps SET title = ?, body = ? WHERE walkthrough = ? AND id = ?", [input.title, input.body, walkthrough, id]);
+      order.forEach((x, i) => ctx.db.run("UPDATE walkthrough_steps SET position = ? WHERE walkthrough = ? AND id = ?", [i, walkthrough, x]));
+      ctx.db.run("UPDATE walkthroughs SET updated_at = ? WHERE id = ?", [now(), walkthrough]);
     })();
-    ctx.emit("reviews", { pr, action: "walkthrough" });
-    return { pr, saved: true, step: report };
+    ctx.emit("reviews", { walkthrough, action: "walkthrough" });
+    return { walkthrough, saved: true, step: report };
   },
 });
 
 export const reviewRemoveStep = defineOp({
   name: "review.remove_step",
-  description: "Take one step out of a PR's walkthrough.",
-  input: z.object({ pr: PrRef, id: z.string() }),
-  handler: (ctx, { pr, id }) => {
-    const { changes } = ctx.db.run("DELETE FROM review_steps WHERE pr = ? AND id = ?", [pr, id]);
-    if (!changes) throw new OpError("not_found", `step ${id} not found in ${pr}`);
-    ctx.emit("reviews", { pr, action: "walkthrough" });
-    return { pr, id };
+  description: "Take one step out of a walkthrough.",
+  input: z.object({ walkthrough: WalkthroughId, id: z.string() }),
+  handler: (ctx, { walkthrough, id }) => {
+    const { changes } = ctx.db.run("DELETE FROM walkthrough_steps WHERE walkthrough = ? AND id = ?", [walkthrough, id]);
+    if (!changes) throw new OpError("not_found", `step ${id} not found in ${walkthrough}`);
+    ctx.emit("reviews", { walkthrough, action: "walkthrough" });
+    return { walkthrough, id };
   },
+});
+
+export const reviewWalkthroughs = defineOp({
+  name: "review.walkthroughs",
+  description: "List walkthroughs, or only those covering one PR: id, title, PR and step counts, how many Hank has ticked, and how many a push left stale.",
+  input: z.object({ pr: PrRef.optional() }),
+  handler: ({ db }, { pr }) => listWalkthroughs(db, pr),
 });
 
 export const reviewWalkthrough = defineOp({
   name: "review.walkthrough",
   description:
-    "Read a PR's walkthrough back as Hank sees it now: each step's range at the current head, its first and last line of code, and warnings, including steps a push left stale. Check it after pushing a fix (review.open with refresh moves the steps first).",
-  input: z.object({ pr: PrRef }),
-  handler: (ctx, { pr }) => walkthroughReport(ctx, pr),
+    "Read a walkthrough back as Hank sees it now: each step's PR and range at the current head, its first and last line of code, and warnings, including steps a push left stale. Check it after pushing a fix (review.open with refresh moves the steps first).",
+  input: z.object({ id: WalkthroughId.optional(), pr: PrRef.optional().describe("The one-PR walkthrough of this PR, instead of id."), check: z.boolean().default(true).describe("false returns the document as stored, without checking each step against the code.") }),
+  handler: async (ctx, { id: given, pr, check }): Promise<WalkthroughDoc | Awaited<ReturnType<typeof walkthroughReport>>> => {
+    const id = given ?? pr;
+    if (!id) throw new OpError("invalid_input", "give id");
+    walkthroughExists(ctx.db, id);
+    return check ? walkthroughReport(ctx, id) : readWalkthrough(ctx.db, id);
+  },
 });
 
 export const reviewFocus = defineOp({
   name: "review.focus",
   description:
-    "Point Hank's reviewer at something while you talk in chat: a walkthrough step, or a file and line range (highlighted with the code around it). Opens the PR in the reviewer if it is not open.",
+    "Point Hank's reviewer at something while you talk in chat: a walkthrough step (`walkthrough` and `step`), or a PR's file and line range (highlighted with the code around it). Opens the PR in the reviewer if it is not open.",
   input: z.object({
-    pr: PrRef,
+    walkthrough: WalkthroughId.optional(),
     step: z.string().optional(),
+    pr: PrRef.optional(),
     path: z.string().optional(),
     side: z.enum(["LEFT", "RIGHT"]).default("RIGHT"),
     line: z.number().int().positive().optional(),
     end_line: z.number().int().positive().optional(),
   }),
-  handler: (ctx, { pr, step, path, side, line, end_line }) => {
+  handler: (ctx, { walkthrough, step, pr, path, side, line, end_line }) => {
+    if (step) {
+      if (!walkthrough) throw new OpError("invalid_input", "a step needs its walkthrough");
+      walkthroughExists(ctx.db, walkthrough);
+      const s = stepRows(ctx.db, walkthrough).find((x) => x.id === step);
+      if (!s) throw new OpError("not_found", `step ${step} not found in ${walkthrough}`);
+      const at = s.pr ?? ctx.db.query<{ pr: string }, [string]>("SELECT pr FROM walkthrough_prs WHERE walkthrough = ? ORDER BY position").get(walkthrough)?.pr;
+      ctx.emit("reviews", { pr: at, action: "focus", walkthrough, step });
+      return { pr: at, focused: step };
+    }
+    if (!pr || !path || !line) throw new OpError("invalid_input", "give walkthrough and step, or pr, path and line");
     summary(ctx.db, pr);
-    if (step && !stepRows(ctx.db, pr).some((s) => s.id === step)) throw new OpError("not_found", `step ${step} not found in ${pr}`);
-    if (path && !fileRows(ctx.db, pr).some((f) => f.path === path)) throw new OpError("invalid_input", `${path} is not changed in ${pr}`);
-    if (!step && !(path && line)) throw new OpError("invalid_input", "give step, or path and line");
-    ctx.emit("reviews", { pr, action: "focus", step, path, side, line, end_line: end_line ?? line });
-    return { pr, focused: step ?? `${path}:${line}` };
+    if (!fileRows(ctx.db, pr).some((f) => f.path === path)) throw new OpError("invalid_input", `${path} is not changed in ${pr}`);
+    ctx.emit("reviews", { pr, action: "focus", path, side, line, end_line: end_line ?? line });
+    return { pr, focused: `${path}:${line}` };
   },
 });
 
-const GUIDE = `# Reviewing a PR with Hank
+const GUIDE = `# Reviewing PRs with Hank
 
 The reviewer is a living document: Hank reads it in hankquarters while talking to you in Claude Code.
 
 1. **Open** — \`review.open {pr: "owner/repo#123"}\` (or a PR URL). Read the code from a local checkout.
-2. **Write the walkthrough** — \`review.set_walkthrough {pr, overview, steps}\`. The overview says what the PR does
-   and how to read it. Steps go in reading order; each is prose, or a range of a changed file:
-   \`{id: "compile", title, body, path, match: "def compile_rules(", end_match: "return sql"}\`
+2. **Write the walkthrough** — \`review.set_walkthrough {id, title, prs, overview, steps}\`. One walkthrough can cover
+   one PR or a whole stack, across repos: \`prs\` lists them bottom first, and each code step names its \`pr\`.
+   The overview says what the work does and how to read it. Steps go in reading order; each is prose, or a range
+   of a changed file:
+   \`{id: "compile", pr: "acme/api#12", title, body, path, match: "def compile_rules(", end_match: "return sql"}\`
    or \`{..., match: "class Standard", lines: 40}\`. Prefer \`match\` over line numbers: it is checked against
    the file at the PR head and follows the code across pushes. Removed code: \`side: "LEFT"\`.
 3. **Verify** — every write returns a report per step: \`where\`, the \`first\` and \`last\` line of code it landed
    on, changed lines and comments in range, and \`warnings\`. Read it; fix any step that landed wrong.
-   \`dry_run: true\` checks without saving. \`review.walkthrough {pr}\` reads the report back at any time.
-4. **Keep it current** — change one step with \`review.set_step\` (only the fields that change; \`after\` reorders),
-   drop one with \`review.remove_step\`. After pushing a fix, call \`review.open {pr, refresh: true}\`: steps,
-   threads and drafts move to the new lines. Steps whose code could not be found are \`stale\`; re-point them.
-5. **Talk** — point Hank's screen with \`review.focus {pr, step}\` or \`{pr, path, line, end_line}\`. His questions
-   arrive on the \`questions\` event topic (\`kind: "review"\`) and in \`review.questions\`; answer with
+   \`dry_run: true\` checks without saving. \`review.walkthrough {id}\` reads the report back at any time;
+   \`review.walkthroughs\` lists them.
+4. **Keep it current** — change one step with \`review.set_step {walkthrough, id, ...}\` (only the fields that
+   change; \`after\` reorders), drop one with \`review.remove_step\`. After pushing a fix, call
+   \`review.open {pr, refresh: true}\`: steps, threads and drafts on that PR move to the new lines. Steps whose
+   code could not be found are \`stale\`; re-point them.
+5. **Talk** — point Hank's screen with \`review.focus {walkthrough, step}\` or \`{pr, path, line, end_line}\`. His
+   questions arrive on the \`questions\` event topic (\`kind: "review"\`) and in \`review.questions\`; answer with
    \`review.comment {thread, text}\`. Comments for GitHub go in \`review.draft\`; only Hank posts them.
 `;
 
@@ -820,12 +960,12 @@ export const reviewGuide = defineOp({
 export const reviewCheckStep = defineOp({
   name: "review.check_step",
   description: "Mark a walkthrough step as read or unread.",
-  input: z.object({ pr: PrRef, id: z.string(), done: z.boolean() }),
-  handler: (ctx, { pr, id, done }) => {
-    const { changes } = ctx.db.run("UPDATE review_steps SET done = ? WHERE pr = ? AND id = ?", [done ? 1 : 0, pr, id]);
-    if (!changes) throw new OpError("not_found", `step ${id} not found in ${pr}`);
-    ctx.emit("reviews", { pr, action: "step" });
-    return { pr, id, done };
+  input: z.object({ walkthrough: WalkthroughId, id: z.string(), done: z.boolean() }),
+  handler: (ctx, { walkthrough, id, done }) => {
+    const { changes } = ctx.db.run("UPDATE walkthrough_steps SET done = ? WHERE walkthrough = ? AND id = ?", [done ? 1 : 0, walkthrough, id]);
+    if (!changes) throw new OpError("not_found", `step ${id} not found in ${walkthrough}`);
+    ctx.emit("reviews", { walkthrough, action: "step" });
+    return { walkthrough, id, done };
   },
 });
 
@@ -1004,6 +1144,7 @@ export const reviewOps = [
   reviewSetWalkthrough,
   reviewSetStep,
   reviewRemoveStep,
+  reviewWalkthroughs,
   reviewWalkthrough,
   reviewFocus,
   reviewGuide,

@@ -29,6 +29,11 @@ Never point a dev instance at the live data directory.
 - MCP: `http://127.0.0.1:4800/mcp` (tool names are op names with `_` for `.`).
 - Notes: add to a note with `notes.append`; to rewrite one, read it with `notes.get` and pass its
   `updated_at` as `expected_updated_at`, so an edit Hank is making isn't overwritten.
+- Canvas: push a document for Hank with `canvas.put` (blocks: markdown, callout, code, diff, table,
+  checklist, stats, chart; stable ids), then change single blocks with `canvas.set_block` /
+  `canvas.patch_block` and he sees them update in place. Pass `notify` to send a desktop notification.
+  His questions arrive on the `questions` topic (`hq events --topic questions` under Monitor) and in
+  `canvas.questions`; answer with `canvas.comment`.
 - CLI: `hq ops`, `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
 

@@ -1,9 +1,10 @@
 import { type ComponentType, type ReactNode, useEffect, useMemo, useState } from "react";
-import { DiffIcon, NotesIcon, TodayIcon } from "./components/icons.tsx";
+import { CanvasIcon, DiffIcon, NotesIcon, TodayIcon } from "./components/icons.tsx";
 import { Palette } from "./components/Palette.tsx";
 import { useConnected } from "./lib/api.ts";
 import { runCommand, useCommands } from "./lib/commands.ts";
 import { desktop, isDesktop } from "./lib/desktop.ts";
+import { Canvas } from "./views/Canvas.tsx";
 import { Capture } from "./views/Capture.tsx";
 import { DiffBench } from "./views/DiffBench.tsx";
 import { Notes } from "./views/Notes.tsx";
@@ -14,6 +15,7 @@ type ViewDef = { id: string; label: string; icon: ReactNode; section: string; Co
 const VIEWS: ViewDef[] = [
   { id: "today", label: "Today", icon: <TodayIcon />, section: "Workspace", Component: Today },
   { id: "notes", label: "Notes", icon: <NotesIcon />, section: "Workspace", Component: Notes },
+  { id: "canvas", label: "Canvas", icon: <CanvasIcon />, section: "Workspace", Component: Canvas },
   { id: "diff-bench", label: "Diff Bench", icon: <DiffIcon />, section: "Developer", Component: DiffBench },
 ];
 

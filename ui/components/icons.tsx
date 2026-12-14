@@ -23,6 +23,13 @@ export const NotesIcon = () => (
   </svg>
 );
 
+export const CanvasIcon = () => (
+  <svg {...base}>
+    <rect x="1.5" y="2" width="13" height="12" rx="2.5" />
+    <path d="M4.5 5.5h7M4.5 8.5h3M9.5 8.5h2v3h-2zM4.5 11.5h3" />
+  </svg>
+);
+
 export const DiffIcon = () => (
   <svg {...base}>
     <path d="M5 2.5v5M2.5 5h5M9 11h4.5" />

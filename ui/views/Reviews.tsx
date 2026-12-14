@@ -165,7 +165,15 @@ export function Reviews() {
               <>
                 <div className="note-list-heading">Walkthroughs</div>
                 {list.walkthroughs.map((w) => (
-                  <div key={w.id} className="note-row pr-row walk-row" onMouseDown={() => openWalkthrough(w.id)}>
+                  <div
+                    key={w.id}
+                    className="note-row pr-row walk-row"
+                    onMouseDown={(e) => e.button === 0 && openWalkthrough(w.id)}
+                    onContextMenu={async (e) => {
+                      const picked = await contextMenu(e, [{ id: "delete", label: "Delete Walkthrough" }]);
+                      if (picked === "delete" && confirm(`Delete the walkthrough "${w.title}"? Its PRs and comments stay.`)) call("review.delete_walkthrough", { id: w.id });
+                    }}
+                  >
                     <div className="note-row-title">{w.title}</div>
                     <div className="note-row-meta">
                       {w.prs} PRs · {w.done}/{w.steps} steps read{w.stale ? ` · ${w.stale} stale` : ""}

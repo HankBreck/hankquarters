@@ -164,6 +164,8 @@ test("a walkthrough spans a stack: steps name their PR, and Hank's ticks survive
     ["core", 0],
   ]);
   expect((await op("review.list")).body.result.walkthroughs[0]).toMatchObject({ id: "stack", prs: 2, steps: 3, done: 1 });
+  await op("review.delete_walkthrough", { id: "stack" });
+  expect((await op("review.get", { pr: "acme/widgets#2" })).body.result.walkthroughs).toEqual([]);
 });
 
 test("steps found by their code report where they landed, follow it across a push, and go stale when it is gone", async () => {

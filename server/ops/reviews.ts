@@ -874,6 +874,22 @@ export const reviewRemoveStep = defineOp({
   },
 });
 
+export const reviewDeleteWalkthrough = defineOp({
+  name: "review.delete_walkthrough",
+  description: "Delete a walkthrough and its steps, e.g. one merged into a larger walkthrough. The PRs and their comments are untouched.",
+  input: z.object({ id: WalkthroughId }),
+  handler: (ctx, { id }) => {
+    walkthroughExists(ctx.db, id);
+    ctx.db.transaction(() => {
+      ctx.db.run("DELETE FROM walkthrough_steps WHERE walkthrough = ?", [id]);
+      ctx.db.run("DELETE FROM walkthrough_prs WHERE walkthrough = ?", [id]);
+      ctx.db.run("DELETE FROM walkthroughs WHERE id = ?", [id]);
+    })();
+    ctx.emit("reviews", { walkthrough: id, action: "walkthrough" });
+    return { id, deleted: true };
+  },
+});
+
 export const reviewWalkthroughs = defineOp({
   name: "review.walkthroughs",
   description: "List walkthroughs, or only those covering one PR: id, title, PR and step counts, how many Hank has ticked, and how many a push left stale.",
@@ -1146,6 +1162,7 @@ export const reviewOps = [
   reviewRemoveStep,
   reviewWalkthroughs,
   reviewWalkthrough,
+  reviewDeleteWalkthrough,
   reviewFocus,
   reviewGuide,
   reviewCheckStep,

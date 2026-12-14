@@ -7,7 +7,9 @@ const BASE = process.env.HQ_URL ?? "http://127.0.0.1:4800";
 
 const HELP = `hq — hankquarters CLI
 
-  hq ops                       list every operation and its input
+  hq ops                       list every operation
+  hq help <op.name>            what an operation does and the input it takes
+  hq review.guide              how to write and keep up a PR walkthrough
   hq <op.name> [--key value]   call an operation, e.g. hq todos.update --id 3 --done true
   hq <op.name> '<json>'        call an operation with a JSON input
   hq todo <text...>            add a todo to today
@@ -59,6 +61,35 @@ export function parseFlags(args: string[]): Record<string, unknown> {
   return out;
 }
 
+type JsonSchema = { type?: string | string[]; description?: string; enum?: unknown[]; default?: unknown; properties?: Record<string, JsonSchema>; required?: string[]; items?: JsonSchema; anyOf?: JsonSchema[] };
+
+function typeName(s: JsonSchema): string {
+  if (s.enum) return s.enum.map((v) => JSON.stringify(v)).join(" | ");
+  if (s.anyOf) return s.anyOf.map(typeName).join(" | ");
+  if (s.type === "array") return `${s.items ? typeName(s.items) : "unknown"}[]`;
+  if (s.type === "object" && s.properties) return `{ ${Object.keys(s.properties).join(", ")} }`;
+  return Array.isArray(s.type) ? s.type.join(" | ") : (s.type ?? "any");
+}
+
+/** Prints an op's description and inputs, nested objects (like walkthrough steps) included. */
+async function describe(name: string) {
+  const ops = (await (await fetch(`${BASE}/api/ops`).catch(() => fail(`not reachable at ${BASE}`))).json()) as { name: string; description: string; inputSchema: JsonSchema }[];
+  const op = ops.find((o) => o.name === name);
+  if (!op) fail(`no op ${name}; hq ops lists them`);
+  console.log(`${op.name}\n\n${op.description}\n`);
+  const fields = (schema: JsonSchema, indent: string) => {
+    for (const [key, s] of Object.entries(schema.properties ?? {})) {
+      const req = schema.required?.includes(key) && s.default === undefined ? "" : "?";
+      const def = s.default === undefined ? "" : ` (default ${JSON.stringify(s.default)})`;
+      console.log(`${indent}${key}${req}: ${typeName(s)}${def}${s.description ? `  ${s.description}` : ""}`);
+      const inner = s.type === "array" ? s.items : s;
+      if (inner?.type === "object" && inner.properties) fields(inner, `${indent}    `);
+    }
+  };
+  console.log("Input:");
+  fields(op.inputSchema, "  ");
+}
+
 function print(value: unknown) {
   console.log(JSON.stringify(value, null, 2));
 }
@@ -86,10 +117,13 @@ if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
   switch (cmd) {
     case undefined:
-    case "help":
     case "--help":
     case "-h":
       console.log(HELP);
+      break;
+    case "help":
+      if (rest[0]) await describe(rest[0]);
+      else console.log(HELP);
       break;
     case "ops":
       for (const op of (await (await fetch(`${BASE}/api/ops`)).json()) as { name: string; description: string }[]) {
@@ -113,6 +147,14 @@ if (import.meta.main) {
       process.exit(await proc.exited);
     }
     default: {
+      if (rest.includes("--help")) {
+        await describe(cmd);
+        break;
+      }
+      if (cmd === "review.guide" && rest.length === 0) {
+        console.log(((await call(cmd, {})) as { guide: string }).guide);
+        break;
+      }
       const input = rest.length === 1 && rest[0]!.trim().startsWith("{") ? JSON.parse(rest[0]!) : parseFlags(rest);
       print(await call(cmd, input));
     }

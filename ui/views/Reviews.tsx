@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Row, RowKind } from "../../server/diff/rows.ts";
 import type { GhThreadRow, PrSummary, Review, ReviewDiff, ReviewDraft, ReviewStep, ReviewThread } from "../../server/ops/reviews.ts";
+import { Splitter, useStoredWidth } from "../components/Splitter.tsx";
 import { Toolbar } from "../components/Toolbar.tsx";
 import { DiffViewport } from "../diff/DiffViewport.ts";
 import { call, onEvent, useOp } from "../lib/api.ts";
@@ -30,8 +31,20 @@ const FLASH_MS = 1400;
 function routeParams() {
   const [id, query = ""] = location.hash.slice(1).split("?");
   const params = new URLSearchParams(query);
-  return id === "reviews" ? { pr: params.get("pr") ?? undefined, thread: params.get("thread") ?? undefined } : {};
+  if (id !== "reviews") return {};
+  const num = (k: string) => (params.has(k) ? Number(params.get(k)) : undefined);
+  const path = params.get("path") ?? undefined;
+  const step = params.get("step") ?? undefined;
+  const thread = params.get("thread") ?? undefined;
+  const focus: Focus | undefined =
+    thread || step || path
+      ? { thread, step, path, side: params.get("side") === "LEFT" ? "LEFT" : "RIGHT", line: num("line"), end: num("end") }
+      : undefined;
+  return { pr: params.get("pr") ?? undefined, focus };
 }
+
+/** Something to bring into view once the PR is open: a thread, a walkthrough step, or a range of lines. */
+type Focus = { thread?: string; step?: string; path?: string; side: Side; line?: number; end?: number };
 
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const sameRef = (a: ThreadRef | undefined, b: ThreadRef | undefined) => !!a && !!b && a.type === b.type && a.id === b.id;
@@ -40,15 +53,16 @@ const PR_REF = /^(?:https:\/\/github\.com\/)?[\w.-]+\/[\w.-]+(?:#|\/pull\/)\d+/;
 export function Reviews() {
   const { data: list } = useOp<ListResult>("review.list", {}, ["reviews"]);
   const [key, setKey] = useState(() => routeParams().pr ?? localStorage.getItem("hq.reviews.selected") ?? undefined);
-  const [focusThread, setFocusThread] = useState(() => routeParams().thread);
+  const [focus, setFocus] = useState(() => routeParams().focus);
+  const [listWidth, setListWidth] = useStoredWidth("hq.reviews.listWidth", 270);
   const [filter, setFilter] = useState("");
   const [opening, setOpening] = useState<string>();
 
   useEffect(() => {
     const onHash = () => {
-      const { pr, thread } = routeParams();
-      if (pr) setKey(pr);
-      if (thread) setFocusThread(thread);
+      const params = routeParams();
+      if (params.pr) setKey(params.pr);
+      if (params.focus) setFocus(params.focus);
     };
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
@@ -114,8 +128,9 @@ export function Reviews() {
           Sync
         </button>
       </Toolbar>
-      <div className="review-layout">
+      <div className="review-layout" style={{ gridTemplateColumns: `${listWidth}px 1fr` }}>
         <div className="pr-list-pane">
+          <Splitter width={listWidth} onChange={setListWidth} initial={270} min={180} max={520} edge="right" />
           <label className="search-field">
             <input
               value={filter}
@@ -154,7 +169,7 @@ export function Reviews() {
           </div>
         </div>
         {key ? (
-          <ReviewPane key={key} prKey={key} focusThread={focusThread} onFocused={() => setFocusThread(undefined)} onSelectPr={select} />
+          <ReviewPane key={key} prKey={key} focus={focus} onFocused={() => setFocus(undefined)} onSelectPr={select} />
         ) : (
           <div className="note-placeholder">No pull request selected</div>
         )}
@@ -426,12 +441,12 @@ function commentsIn(review: Review, step: ReviewStep): InRange {
 
 function ReviewPane({
   prKey,
-  focusThread,
+  focus,
   onFocused,
   onSelectPr,
 }: {
   prKey: string;
-  focusThread?: string;
+  focus?: Focus;
   onFocused: () => void;
   onSelectPr: (key: string) => void;
 }) {
@@ -448,6 +463,7 @@ function ReviewPane({
     return saved === "comments" || saved === "files" || saved === "about" ? saved : "walkthrough";
   });
   const [submitting, setSubmitting] = useState(false);
+  const [inspectorWidth, setInspectorWidth] = useStoredWidth("hq.reviews.inspectorWidth", 330);
   const [flashing, setFlashing] = useState<Set<string>>(new Set());
   const [composeMode, setComposeMode] = useState<"ask" | "draft">("ask");
   const [text, setText] = useState("");
@@ -627,12 +643,21 @@ function ReviewPane({
     }
   }, [built]);
 
-  // A notification or link can ask for a thread; select it once its row exists.
+  // A notification, a link or Claude's review.focus asks for a thread, step or range; show it once the diff is built.
   useEffect(() => {
-    if (!focusThread || !built) return;
-    jumpToRef({ type: "local", id: focusThread });
+    if (!focus || !built || !review) return;
     onFocused();
-  }, [focusThread, built]);
+    if (focus.thread) jumpToRef({ type: "local", id: focus.thread });
+    else if (focus.step) {
+      const index = steps.findIndex((s) => s.id === focus.step);
+      if (index >= 0) goToStep(index);
+    } else if (focus.path && focus.line) {
+      const end = Math.max(focus.end ?? focus.line, focus.line);
+      if (focus.side === "RIGHT") ensureContext(focus.path, focus.line - STEP_CONTEXT, end + STEP_CONTEXT);
+      revealLine(focus.path, focus.side, focus.line, false);
+      setSel({ kind: "line", path: focus.path, side: focus.side, line: end, start: end > focus.line ? focus.line : undefined });
+    }
+  }, [focus, built]);
 
   function lineAt(i: number, side?: Side): Selection {
     const b = state.current.built;
@@ -848,7 +873,7 @@ function ReviewPane({
   const showComposer = !selectedGh && !selectedDraft;
 
   return (
-    <div className="review-pane">
+    <div className="review-pane" style={{ gridTemplateColumns: `1fr ${inspectorWidth}px` }}>
       <div className="review-main">
         {pr && (
           <div className="pr-header">
@@ -930,6 +955,7 @@ function ReviewPane({
         {!diff && <div className="review-loading">{pr?.synced_at ? "Loading diff…" : "Fetching from GitHub…"}</div>}
       </div>
       <aside className="inspector">
+        <Splitter width={inspectorWidth} onChange={setInspectorWidth} initial={330} min={260} max={900} edge="left" />
         <div className="inspector-focus">
           {selectedThread && <LocalThread thread={selectedThread} />}
           {selectedGh && <GhThread thread={selectedGh} />}
@@ -1230,6 +1256,7 @@ function WalkthroughList({ review, active, onGo, onRef }: { review: Review; acti
               <span className="stop-title">{s.title}</span>
               {count > 0 && i !== active && <span className="badge muted">{count}</span>}
             </div>
+            {s.stale ? <div className="stop-stale">A push changed this code; Claude needs to point the step again.</div> : null}
             {s.path && (
               <div className="stop-where">
                 {s.path.split("/").at(-1)}:{s.start_line}–{s.end_line}

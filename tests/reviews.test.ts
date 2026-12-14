@@ -34,6 +34,7 @@ const fake = {
   prs: [pr(1, "main", "layer-1"), pr(2, "layer-1", "layer-2")],
   files: new Map<number, GhFile[]>([[2, [{ path: "src/app.py", old_path: null, status: "modified", additions: 2, deletions: 1, patch: PATCH_V1 }]]]),
   submitted: [] as GhReview[],
+  blobs: new Map<string, string>(),
 };
 
 const github: GitHub = {
@@ -41,7 +42,7 @@ const github: GitHub = {
   search: async (q) => (q.includes("author:@me") && !q.includes("-author") ? fake.prs : []),
   pr: async (_repo, number) => ({ pr: { ...fake.prs.find((p) => p.number === number)!, body: "Why this change" }, threads: [] }),
   files: async (_repo, number) => fake.files.get(number) ?? [],
-  contents: async () => "import x\none()\ntwo()\nrenamed()\nextra()\nkeep()\nafter_a()\nafter_b()\n",
+  contents: async (_repo, sha) => fake.blobs.get(sha) ?? "import x\none()\ntwo()\nrenamed()\nextra()\nkeep()\nafter_a()\nafter_b()\n",
   submitReview: async (_repo, _number, review) => {
     fake.submitted.push(review);
     return { url: "https://github.com/acme/widgets/pull/2#review" };
@@ -147,4 +148,32 @@ test("walkthrough steps point at changed files only, and keep Hank's tick when C
     ["intro", null, 0],
     ["core", "src/app.py", 1],
   ]);
+});
+
+test("steps found by their code report where they landed, follow it across a push, and go stale when it is gone", async () => {
+  const pr = "acme/widgets#2";
+  const ambiguous = await op("review.set_walkthrough", { pr, steps: [{ id: "x", title: "X", body: "", path: "src/app.py", match: "()", lines: 1 }] });
+  expect(ambiguous.body.error.message).toContain("is on lines 2, 3, 4");
+  const core = { id: "core", title: "Core", body: "", path: "src/app.py", match: "renamed", end_match: "extra" };
+  const posted = (await op("review.set_walkthrough", { pr, steps: [core, { id: "gone", title: "Gone", body: "", path: "src/app.py", match: "one()", lines: 1 }] })).body.result;
+  expect(posted.steps[0]).toMatchObject({ where: "src/app.py:4-5", first: "renamed()", last: "extra()", changed_lines: 2, warnings: [] });
+
+  // The fix drops one() and two() and adds an import, so the core step moves up a line.
+  fake.prs[1] = { ...fake.prs[1]!, head_sha: "sha-2c", gh_updated_at: "2026-12-03T00:00:00Z" };
+  fake.files.set(2, [{ path: "src/app.py", old_path: null, status: "modified", additions: 3, deletions: 1, patch: "@@ -1,3 +1,5 @@\n import x\n+import y\n-old()\n+renamed()\n+extra()\n keep()" }]);
+  fake.blobs.set("sha-2c", "import x\nimport y\nrenamed()\nextra()\nkeep()\n");
+  await op("review.open", { pr, refresh: true });
+  const after = (await op("review.walkthrough", { pr })).body.result.steps;
+  expect(after.map((s: any) => [s.id, s.where, s.stale])).toEqual([
+    ["core", "src/app.py:3-4", false],
+    ["gone", "src/app.py:2-2", true],
+  ]);
+
+  const fixed = (await op("review.set_step", { pr, id: "gone", match: "import y", lines: 1, after: null })).body.result.step;
+  expect(fixed).toMatchObject({ first: "import y", stale: false });
+  const steps = (await op("review.get", { pr })).body.result.steps;
+  expect(steps.map((s: any) => s.id)).toEqual(["gone", "core"]);
+
+  await op("review.focus", { pr, step: "core" });
+  expect(events.some((e) => e.topic === "reviews" && e.data.action === "focus" && e.data.step === "core")).toBe(true);
 });

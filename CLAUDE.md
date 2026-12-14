@@ -34,14 +34,17 @@ Never point a dev instance at the live data directory.
   `canvas.patch_block` and he sees them update in place. Pass `notify` to send a desktop notification.
   His questions arrive on the `questions` topic (`hq events --topic questions` under Monitor) and in
   `canvas.questions`; answer with `canvas.comment`.
-- Reviews: start with `review.open` (`"owner/repo#123"` or a PR URL). Read the code from a local
-  checkout, then write the walkthrough Hank reads with `review.set_walkthrough`: an overview, then
-  steps in reading order, each a line range of a changed file (shown highlighted with the code around
-  it and its comments) or plain prose. Add notes and answers with `review.comment` (anchored to a
-  line, or the whole PR), and comments meant for GitHub with `review.draft`. Drafts stay local: only Hank posts them, from the UI. His questions
-  arrive on the same `questions` topic (`kind: "review"`) and in `review.questions`.
-- CLI: `hq ops`, `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
+- Reviews: `hq review.guide` (or the `review_guide` tool) is the how-to. In short: `review.open`, read the
+  code from a local checkout, then `review.set_walkthrough` with steps located by `match` text rather than
+  line numbers, and read the per-step report it returns to check each step landed where you meant. Steps
+  follow their code across pushes (`review.open` with `refresh` after pushing a fix; `review.walkthrough`
+  shows any that went stale); edit one with `review.set_step`. Point Hank's screen with `review.focus`.
+  Notes and answers go in `review.comment`, comments meant for GitHub in `review.draft`: drafts stay
+  local, and only Hank posts them, from the UI. His questions arrive on the `questions` topic
+  (`kind: "review"`) and in `review.questions`.
+- CLI: `hq ops`, `hq help <op>` (description and inputs), `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
+
 
 ## Desktop app
 

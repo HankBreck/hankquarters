@@ -1389,6 +1389,7 @@ html.capture body {
 }
 
 .pr-list-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1858,6 +1859,8 @@ html.capture body {
 }
 
 .inspector {
+  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -2128,4 +2131,28 @@ html.capture body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
+}
+
+.splitter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 5;
+  width: 7px;
+  cursor: col-resize;
+}
+
+.splitter-right { right: -4px; }
+.splitter-left { left: -4px; }
+
+body.resizing,
+body.resizing * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+
+.stop-stale {
+  margin: 4px 0 0 28px;
+  font-size: 12px;
+  color: var(--orange, #d9822b);
 }

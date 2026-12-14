@@ -1,7 +1,7 @@
 import { type ComponentType, type ReactNode, useEffect, useMemo, useState } from "react";
 import { CanvasIcon, DiffIcon, NotesIcon, ReviewIcon, TodayIcon } from "./components/icons.tsx";
 import { Palette } from "./components/Palette.tsx";
-import { useConnected } from "./lib/api.ts";
+import { onEvent, useConnected } from "./lib/api.ts";
 import { runCommand, useCommands } from "./lib/commands.ts";
 import { desktop, isDesktop } from "./lib/desktop.ts";
 import { Canvas } from "./views/Canvas.tsx";
@@ -50,6 +50,27 @@ function Workspace({ route, setRoute }: { route: ReturnType<typeof parseRoute>; 
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
   }, []);
+
+  // Claude's review.focus brings the reviewer to the front at what it is talking about; popouts stay put.
+  useEffect(
+    () =>
+      route.popout
+        ? undefined
+        : onEvent("reviews", (event) => {
+            const d = event.data as { action?: string; pr: string; step?: string; path?: string; side?: string; line?: number; end_line?: number };
+            if (d?.action !== "focus") return;
+            const q = new URLSearchParams({ pr: d.pr, n: String(Date.now()) });
+            if (d.step) q.set("step", d.step);
+            if (d.path && d.line) {
+              q.set("path", d.path);
+              q.set("side", d.side ?? "RIGHT");
+              q.set("line", String(d.line));
+              q.set("end", String(d.end_line ?? d.line));
+            }
+            location.hash = `reviews?${q}`;
+          }),
+    [route.popout],
+  );
 
   useEffect(() => {
     document.title = route.popout ? active.label : "Hankquarters";

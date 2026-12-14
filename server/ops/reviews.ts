@@ -77,6 +77,8 @@ export type ReviewDraft = {
 
 export type ReviewStep = {
   id: string;
+  /** 1 when a push changed the code so much the step's lines could not be found again. */
+  stale?: number;
   title: string;
   body: string;
   path: string | null;
@@ -223,6 +225,7 @@ async function syncDetail(ctx: OpContext, repo: string, number: number): Promise
     ctx.db.run("DELETE FROM pr_blobs WHERE repo = ? AND sha NOT IN (SELECT coalesce(synced_sha, '') FROM prs WHERE repo = ?) AND sha != ?", [repo, repo, pr.head_sha]);
     ctx.db.run("UPDATE prs SET synced_at = ?, synced_sha = ? WHERE key = ?", [now(), pr.head_sha, key]);
   })();
+  await reanchorSteps(ctx, key, pr.head_sha);
   diffCache.delete(key);
   ctx.emit("reviews", { pr: key, action: "sync" });
   return key;
@@ -380,7 +383,7 @@ function readReview(ctx: OpContext, key: string, viewer: string): Review {
     )
     .all(key);
   const steps = db
-    .query<ReviewStep, [string]>("SELECT id, title, body, path, side, start_line, end_line, done FROM review_steps WHERE pr = ? ORDER BY position")
+    .query<ReviewStep, [string]>("SELECT id, title, body, path, side, start_line, end_line, done, stale FROM review_steps WHERE pr = ? ORDER BY position")
     .all(key);
   const walkthrough = db.query<Walkthrough, [string]>("SELECT overview, updated_at FROM review_walkthroughs WHERE pr = ?").get(key);
   return { pr, viewer, files, gh_threads, threads, drafts, walkthrough, steps, stack: stackOf(db, pr) };
@@ -470,14 +473,7 @@ export const reviewContext = defineOp({
     const file = fileRows(ctx.db, pr).find((f) => f.path === path);
     if (!file || file.status === "removed") throw new OpError("not_found", `${path} has no new version in ${pr}`);
     const sha = row.synced_sha ?? row.head_sha;
-    let lines = cachedBlob(ctx.db, row.repo, sha, path);
-    if (!lines) {
-      const text = await ctx.github.contents(row.repo, sha, path).catch((err) => {
-        throw new OpError("conflict", `could not fetch ${path} from GitHub: ${err.message ?? err}`);
-      });
-      ctx.db.run("INSERT OR REPLACE INTO pr_blobs (repo, sha, path, text) VALUES (?, ?, ?, ?)", [row.repo, sha, path, text]);
-      lines = text.split("\n");
-    }
+    const lines = await headBlob(ctx, row.repo, sha, path);
     // A file ending in a newline splits into a last empty string that is not a line.
     const total = lines.at(-1) === "" ? lines.length - 1 : lines.length;
     const start = Math.min(from, total + 1);
@@ -487,61 +483,338 @@ export const reviewContext = defineOp({
   },
 });
 
+const StepTarget = {
+  path: z.string().optional().describe("A changed file. Leave out for a prose step."),
+  side: z.enum(["LEFT", "RIGHT"]).optional().describe("RIGHT (default) is the new file; LEFT is removed code."),
+  start_line: z.number().int().positive().optional().describe("First line. With `match`, only picks the occurrence nearest it."),
+  end_line: z.number().int().positive().optional(),
+  match: z.string().min(1).optional().describe("Text on the range's first line, e.g. `def overlap_problems(`. Preferred over line numbers."),
+  end_match: z.string().min(1).optional().describe("Text on the range's last line, searched from the first line down."),
+  lines: z.number().int().positive().max(2000).optional().describe("Length of the range, instead of end_line or end_match."),
+};
+const StepInput = z.object({
+  id: z.string().regex(/^[\w.-]{1,64}$/),
+  title: z.string().min(1).max(200),
+  body: z.string().max(20_000).describe("Markdown: why this code matters, what it does, what to look for."),
+  ...StepTarget,
+});
+type StepInput = z.infer<typeof StepInput>;
+type Target = Pick<StepInput, keyof typeof StepTarget>;
+
+/** A file's lines on one side: the whole new file at the head, or only the old lines the patch shows. */
+type SideLines = { lines: Map<number, string>; total: number; changed: Set<number> };
+
+async function headBlob(ctx: OpContext, repo: string, sha: string, path: string): Promise<string[]> {
+  const cached = cachedBlob(ctx.db, repo, sha, path);
+  if (cached) return cached;
+  const text = await ctx.github.contents(repo, sha, path).catch((err) => {
+    throw new OpError("conflict", `could not fetch ${path} from GitHub: ${err.message ?? err}`);
+  });
+  ctx.db.run("INSERT OR REPLACE INTO pr_blobs (repo, sha, path, text) VALUES (?, ?, ?, ?)", [repo, sha, path, text]);
+  return text.split("\n");
+}
+
+async function sideLines(ctx: OpContext, pr: string, file: FileRow, side: Side, sha: string): Promise<SideLines> {
+  const hunks = parsePatch(file.patch ?? "");
+  const changed = new Set(hunks.flatMap((h) => h.lines.filter((l) => l.kind === (side === "RIGHT" ? "add" : "del")).map((l) => (side === "RIGHT" ? l.new : l.old))));
+  if (side === "LEFT") {
+    const lines = new Map<number, string>();
+    for (const h of hunks) for (const l of h.lines) if (l.kind !== "add") lines.set(l.old, l.text);
+    return { lines, total: Math.max(0, ...lines.keys()), changed };
+  }
+  const blob = await headBlob(ctx, summary(ctx.db, pr).repo, sha, file.path);
+  const total = blob.at(-1) === "" ? blob.length - 1 : blob.length;
+  return { lines: new Map(blob.slice(0, total).map((t, i) => [i + 1, t])), total, changed };
+}
+
+/** Turns a step's target into a line range, or explains exactly why it can't. */
+function resolveRange(id: string, file: SideLines, t: Target): { start: number; end: number } {
+  const fail = (msg: string): never => {
+    throw new OpError("invalid_input", `step ${id}: ${msg}`);
+  };
+  let start = t.start_line;
+  if (t.match !== undefined) {
+    const hits = [...file.lines].filter(([, text]) => text.includes(t.match!)).map(([n]) => n);
+    if (!hits.length) fail(`no line of ${t.path} contains ${JSON.stringify(t.match)}`);
+    if (hits.length > 1 && t.start_line === undefined) fail(`${JSON.stringify(t.match)} is on lines ${hits.slice(0, 12).join(", ")} of ${t.path}; add start_line near the one you mean, or match more text`);
+    start = hits.reduce((a, b) => (Math.abs(b - (t.start_line ?? b)) < Math.abs(a - (t.start_line ?? a)) ? b : a));
+  }
+  if (start === undefined) return fail("give match or start_line");
+  let end = t.end_line;
+  if (t.end_match !== undefined) {
+    end = [...file.lines.keys()].sort((a, b) => a - b).find((n) => n >= start && file.lines.get(n)!.includes(t.end_match!));
+    if (end === undefined) fail(`no line at or below ${start} of ${t.path} contains ${JSON.stringify(t.end_match)}`);
+  } else if (t.lines !== undefined) end = start + t.lines - 1;
+  if (end === undefined) return fail("give end_line, end_match or lines");
+  if (end < start) fail(`the range ends (${end}) before it starts (${start})`);
+  if (!file.lines.has(start) || !file.lines.has(end)) {
+    fail(t.side === "LEFT" ? `LEFT lines ${start}-${end} are not all in the diff; removed code can only be shown where the patch has it` : `${t.path} has ${file.total} lines, so ${start}-${end} is out of range`);
+  }
+  return { start, end };
+}
+
+const textOf = (file: SideLines, start: number, end: number) => Array.from({ length: end - start + 1 }, (_, i) => file.lines.get(start + i) ?? "").join("\n");
+
+/** Where a range of code sits in a newer version of its file: the same block, else its first or last line, nearest where it was. */
+function findAgain(file: SideLines, text: string, oldStart: number): { start: number; end: number } | undefined {
+  const block = text.split("\n");
+  const nearest = (cands: number[]) => (cands.length ? cands.reduce((a, b) => (Math.abs(b - oldStart) < Math.abs(a - oldStart) ? b : a)) : undefined);
+  const exact = nearest([...file.lines.keys()].filter((n) => block.every((l, i) => file.lines.get(n + i) === l)));
+  if (exact !== undefined) return { start: exact, end: exact + block.length - 1 };
+  const first = block[0]!.trim();
+  const byFirst = first ? nearest([...file.lines].filter(([, t]) => t.trim() === first).map(([n]) => n)) : undefined;
+  if (byFirst !== undefined) return { start: byFirst, end: Math.min(file.total, byFirst + block.length - 1) };
+  const last = block.at(-1)!.trim();
+  const byLast = last ? nearest([...file.lines].filter(([, t]) => t.trim() === last).map(([n]) => n - block.length + 1)) : undefined;
+  if (byLast !== undefined && byLast >= 1) return { start: byLast, end: byLast + block.length - 1 };
+  return undefined;
+}
+
+type StepRow = ReviewStep & { anchor_text: string | null; sha: string | null };
+
+export type StepReport = {
+  id: string;
+  title: string;
+  where: string | null;
+  first: string | null;
+  last: string | null;
+  changed_lines: number;
+  comments: number;
+  stale: boolean;
+  warnings: string[];
+};
+
+/** What Claude needs to check a step landed where it meant: the first and last lines of code, and anything odd. */
+function reportStep(db: Database, pr: string, s: ReviewStep & { stale?: number }, file?: SideLines): StepReport {
+  const base = { id: s.id, title: s.title, stale: !!s.stale };
+  if (!s.path || !s.side || !s.start_line || !s.end_line) return { ...base, where: null, first: null, last: null, changed_lines: 0, comments: 0, warnings: [] };
+  const { start_line: lo, end_line: hi, path, side } = s;
+  const clip = (t: string | undefined) => (t === undefined ? null : t.length > 140 ? `${t.slice(0, 140)}…` : t);
+  let changed = 0;
+  for (let n = lo; n <= hi; n++) if (file?.changed.has(n)) changed++;
+  const inRange = (table: string, extra = "") =>
+    db.query<{ n: number }, [string, string, string, number, number]>(`SELECT count(*) AS n FROM ${table} WHERE pr = ? AND path = ? AND side = ? AND line BETWEEN ? AND ? AND outdated = 0${extra}`).get(pr, path, side, lo, hi)!.n;
+  const comments = inRange("pr_gh_threads") + inRange("review_threads") + inRange("review_drafts", " AND submitted_at IS NULL");
+  const warnings: string[] = [];
+  if (s.stale) warnings.push("a push changed this code and the step's lines could not be found again; set the step again");
+  if (file && changed === 0) warnings.push("no changed lines in this range; check it is the code you meant");
+  if (hi - lo + 1 > 200) warnings.push(`${hi - lo + 1} lines is a lot to read in one step; consider splitting it`);
+  return { ...base, where: `${path}:${lo}-${hi}${side === "LEFT" ? " (removed)" : ""}`, first: clip(file?.lines.get(lo)), last: clip(file?.lines.get(hi)), changed_lines: changed, comments, warnings };
+}
+
+type Resolved = { input: StepInput; start: number | null; end: number | null; side: Side | null; anchor: string | null; file?: SideLines };
+
+async function resolveSteps(ctx: OpContext, pr: string, steps: StepInput[]): Promise<Resolved[]> {
+  const row = summary(ctx.db, pr);
+  const sha = row.synced_sha ?? row.head_sha;
+  const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
+  const loaded = new Map<string, Promise<SideLines>>();
+  return Promise.all(
+    steps.map(async (s): Promise<Resolved> => {
+      if (s.path === undefined) {
+        if (s.match ?? s.start_line ?? s.end_line ?? s.end_match ?? s.lines) throw new OpError("invalid_input", `step ${s.id}: a line range needs a path`);
+        return { input: s, start: null, end: null, side: null, anchor: null };
+      }
+      const side = s.side ?? "RIGHT";
+      const file = files.get(s.path);
+      if (!file) throw new OpError("invalid_input", `step ${s.id}: ${s.path} is not changed in ${pr}; steps can point only at changed files`);
+      if (side === "LEFT" && file.status === "added") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is new, so it has no LEFT side`);
+      if (side === "RIGHT" && file.status === "removed") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is deleted, so use side LEFT`);
+      const k = `${side}:${s.path}`;
+      if (!loaded.has(k)) loaded.set(k, sideLines(ctx, pr, file, side, sha));
+      const lines = await loaded.get(k)!;
+      const { start, end } = resolveRange(s.id, lines, { ...s, side });
+      return { input: s, start, end, side, anchor: textOf(lines, start, end), file: lines };
+    }),
+  );
+}
+
+function writeStep(db: Database, pr: string, r: Resolved, position: number, done: boolean, sha: string) {
+  db.run(
+    "INSERT OR REPLACE INTO review_steps (pr, id, position, title, body, path, side, start_line, end_line, done, anchor_text, sha, stale) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    [pr, r.input.id, position, r.input.title, r.input.body, r.input.path ?? null, r.side, r.start, r.end, done ? 1 : 0, r.anchor, r.anchor === null ? null : sha],
+  );
+}
+
+const stepRows = (db: Database, pr: string) =>
+  db.query<StepRow, [string]>("SELECT id, title, body, path, side, start_line, end_line, done, stale, anchor_text, sha FROM review_steps WHERE pr = ? ORDER BY position").all(pr);
+
+/** Moves each step onto a new head by finding its code again; steps whose code is gone are marked stale. */
+async function reanchorSteps(ctx: OpContext, pr: string, sha: string) {
+  const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
+  const moves: { id: string; start: number; end: number; text: string }[] = [];
+  const lost: string[] = [];
+  for (const s of stepRows(ctx.db, pr)) {
+    if (!s.path || !s.side || !s.start_line || s.anchor_text === null || s.sha === sha || s.stale) continue;
+    const file = files.get(s.path);
+    const lines = file && !(s.side === "RIGHT" && file.status === "removed") ? await sideLines(ctx, pr, file, s.side, sha).catch(() => undefined) : undefined;
+    const at = lines && findAgain(lines, s.anchor_text, s.start_line);
+    if (at && lines) moves.push({ id: s.id, ...at, text: textOf(lines, at.start, at.end) });
+    else lost.push(s.id);
+  }
+  ctx.db.transaction(() => {
+    for (const m of moves) ctx.db.run("UPDATE review_steps SET start_line = ?, end_line = ?, anchor_text = ?, sha = ? WHERE pr = ? AND id = ?", [m.start, m.end, m.text, sha, pr, m.id]);
+    for (const id of lost) ctx.db.run("UPDATE review_steps SET stale = 1, sha = ? WHERE pr = ? AND id = ?", [sha, pr, id]);
+  })();
+}
+
+async function walkthroughReport(ctx: OpContext, pr: string) {
+  const row = summary(ctx.db, pr);
+  const sha = row.synced_sha ?? row.head_sha;
+  const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
+  const steps = stepRows(ctx.db, pr);
+  const reports = await Promise.all(
+    steps.map(async (s) => {
+      const file = s.path ? files.get(s.path) : undefined;
+      const lines = file && s.side ? await sideLines(ctx, pr, file, s.side, sha).catch(() => undefined) : undefined;
+      return reportStep(ctx.db, pr, s, lines);
+    }),
+  );
+  const overview = ctx.db.query<Walkthrough, [string]>("SELECT overview, updated_at FROM review_walkthroughs WHERE pr = ?").get(pr);
+  return { pr, sha, url: `hq://reviews?pr=${encodeURIComponent(pr)}`, overview: overview?.overview ?? null, steps: reports };
+}
+
 export const reviewSetWalkthrough = defineOp({
   name: "review.set_walkthrough",
   description:
-    "Write the guided walkthrough of a PR that Hank reads in the reviewer: a markdown overview (what the PR does and why, how to read it), then steps in reading order. A step about code names a changed file and a line range (new-file lines, or `side: LEFT` for removed code); Hank sees the range highlighted with the code around it, plus every comment on those lines. Steps without a path are prose. Replaces the previous walkthrough; steps that keep their id keep Hank's done tick.",
-  input: z.object({
-    pr: PrRef,
-    overview: z.string().max(40_000).default(""),
-    steps: z
-      .array(
-        z.object({
-          id: z.string().regex(/^[\w.-]{1,64}$/),
-          title: z.string().min(1).max(200),
-          body: z.string().max(20_000).describe("Markdown: why this code matters, what it does, what to look for."),
-          path: z.string().optional(),
-          side: z.enum(["LEFT", "RIGHT"]).default("RIGHT"),
-          start_line: z.number().int().positive().optional(),
-          end_line: z.number().int().positive().optional(),
-        }),
-      )
-      .max(80),
-    notify: Notify,
-  }),
-  handler: (ctx, { pr, overview, steps, notify }) => {
-    const { title } = summary(ctx.db, pr);
-    const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
+    "Write the guided walkthrough Hank reads in the reviewer: a markdown overview, then steps in reading order. A code step names a changed file and a range, best given by `match` (text on its first line) plus `end_match` or `lines`, so you never count lines; `start_line`/`end_line` also work. Hank sees the range highlighted with the code around it and every comment on it. Steps follow their code across pushes. Returns a report per step (first and last line of code it landed on, changed lines, comments, warnings): read it to check each step is where you meant. `dry_run` checks without saving. Replaces the whole walkthrough; steps that keep their id keep Hank's done tick. For one step use review.set_step. See review.guide.",
+  input: z.object({ pr: PrRef, overview: z.string().max(40_000).default(""), steps: z.array(StepInput).max(80), dry_run: z.boolean().default(false), notify: Notify }),
+  handler: async (ctx, { pr, overview, steps, dry_run, notify }) => {
     const ids = new Set<string>();
     for (const s of steps) {
       if (ids.has(s.id)) throw new OpError("invalid_input", `duplicate step id ${s.id}`);
       ids.add(s.id);
-      if (s.path === undefined) continue;
-      const file = files.get(s.path);
-      if (!file) throw new OpError("invalid_input", `step ${s.id}: ${s.path} is not changed in ${pr}; steps can point only at changed files`);
-      if (s.side === "LEFT" && file.status === "added") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is new, so it has no LEFT side`);
-      if (s.side === "RIGHT" && file.status === "removed") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is deleted, so use side LEFT`);
-      if (s.start_line === undefined || s.end_line === undefined || s.end_line < s.start_line) {
-        throw new OpError("invalid_input", `step ${s.id}: a step on a file needs start_line <= end_line`);
-      }
     }
+    const resolved = await resolveSteps(ctx, pr, steps);
+    const reports = resolved.map((r) => reportStep(ctx.db, pr, { ...r.input, path: r.input.path ?? null, side: r.side, start_line: r.start, end_line: r.end, done: 0 }, r.file));
+    if (dry_run) return { pr, saved: false, steps: reports };
+    const row = summary(ctx.db, pr);
     ctx.db.transaction(() => {
       const done = new Set(ctx.db.query<{ id: string }, [string]>("SELECT id FROM review_steps WHERE pr = ? AND done = 1").all(pr).map((r) => r.id));
       ctx.db.run("DELETE FROM review_steps WHERE pr = ?", [pr]);
-      steps.forEach((s, i) =>
-        ctx.db.run("INSERT INTO review_steps (pr, id, position, title, body, path, side, start_line, end_line, done) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-          pr, s.id, i, s.title, s.body, s.path ?? null, s.path ? s.side : null, s.start_line ?? null, s.end_line ?? null, done.has(s.id) ? 1 : 0,
-        ]),
-      );
+      resolved.forEach((r, i) => writeStep(ctx.db, pr, r, i, done.has(r.input.id), row.synced_sha ?? row.head_sha));
       ctx.db.run(
         "INSERT INTO review_walkthroughs (pr, overview, updated_at) VALUES (?, ?, ?) ON CONFLICT (pr) DO UPDATE SET overview = excluded.overview, updated_at = excluded.updated_at",
         [pr, overview, now()],
       );
     })();
     ctx.emit("reviews", { pr, action: "walkthrough" });
-    if (notify) ctx.emit("notify", { title, body: notify, route: `reviews?pr=${encodeURIComponent(pr)}` });
-    return { pr, steps: steps.length };
+    if (notify) ctx.emit("notify", { title: row.title, body: notify, route: `reviews?pr=${encodeURIComponent(pr)}` });
+    return { pr, saved: true, steps: reports };
   },
+});
+
+export const reviewSetStep = defineOp({
+  name: "review.set_step",
+  description:
+    "Add or change one walkthrough step without resending the rest. Give only the fields to change; a new target (match, lines, path...) replaces the old one. `after` moves it after that step id (null puts it first); a new step goes last by default. Returns the step's report.",
+  input: z.object({
+    pr: PrRef,
+    id: z.string().regex(/^[\w.-]{1,64}$/),
+    title: z.string().min(1).max(200).optional(),
+    body: z.string().max(20_000).optional(),
+    ...StepTarget,
+    after: z.string().nullable().optional(),
+    dry_run: z.boolean().default(false),
+  }),
+  handler: async (ctx, { pr, id, title, body, after, dry_run, ...target }) => {
+    const rows = stepRows(ctx.db, pr);
+    const old = rows.find((r) => r.id === id);
+    if (!old && (title === undefined || body === undefined)) throw new OpError("invalid_input", `step ${id} is new, so it needs a title and body`);
+    if (after && !rows.some((r) => r.id === after)) throw new OpError("not_found", `no step ${after} to put ${id} after`);
+    const retarget = Object.values(target).some((v) => v !== undefined);
+    const keep: Target = old?.path
+      ? { path: old.path, side: old.side ?? undefined, start_line: old.start_line ?? undefined, end_line: old.end_line ?? undefined }
+      : {};
+    // A new range on the same file needn't repeat the path.
+    const moved = retarget ? { ...target, path: target.path ?? keep.path, side: target.side ?? (target.path ? undefined : keep.side) } : keep;
+    const input: StepInput = { id, title: title ?? old!.title, body: body ?? old!.body, ...moved };
+    const [r] = await resolveSteps(ctx, pr, [input]);
+    // An untouched target keeps its anchor, so a stale step stays flagged until Claude points it somewhere.
+    const report = reportStep(ctx.db, pr, { ...input, path: input.path ?? null, side: r!.side, start_line: r!.start, end_line: r!.end, done: 0, stale: retarget ? 0 : old?.stale }, r!.file);
+    if (dry_run) return { pr, saved: false, step: report };
+    const sha = summary(ctx.db, pr).synced_sha ?? summary(ctx.db, pr).head_sha;
+    ctx.db.transaction(() => {
+      const order = rows.map((x) => x.id).filter((x) => x !== id);
+      const at = after === undefined ? (old ? rows.findIndex((x) => x.id === id) : order.length) : after === null ? 0 : order.indexOf(after) + 1;
+      order.splice(at, 0, id);
+      if (retarget || !old) writeStep(ctx.db, pr, r!, at, !!old?.done, sha);
+      else ctx.db.run("UPDATE review_steps SET title = ?, body = ? WHERE pr = ? AND id = ?", [input.title, input.body, pr, id]);
+      order.forEach((x, i) => ctx.db.run("UPDATE review_steps SET position = ? WHERE pr = ? AND id = ?", [i, pr, x]));
+    })();
+    ctx.emit("reviews", { pr, action: "walkthrough" });
+    return { pr, saved: true, step: report };
+  },
+});
+
+export const reviewRemoveStep = defineOp({
+  name: "review.remove_step",
+  description: "Take one step out of a PR's walkthrough.",
+  input: z.object({ pr: PrRef, id: z.string() }),
+  handler: (ctx, { pr, id }) => {
+    const { changes } = ctx.db.run("DELETE FROM review_steps WHERE pr = ? AND id = ?", [pr, id]);
+    if (!changes) throw new OpError("not_found", `step ${id} not found in ${pr}`);
+    ctx.emit("reviews", { pr, action: "walkthrough" });
+    return { pr, id };
+  },
+});
+
+export const reviewWalkthrough = defineOp({
+  name: "review.walkthrough",
+  description:
+    "Read a PR's walkthrough back as Hank sees it now: each step's range at the current head, its first and last line of code, and warnings, including steps a push left stale. Check it after pushing a fix (review.open with refresh moves the steps first).",
+  input: z.object({ pr: PrRef }),
+  handler: (ctx, { pr }) => walkthroughReport(ctx, pr),
+});
+
+export const reviewFocus = defineOp({
+  name: "review.focus",
+  description:
+    "Point Hank's reviewer at something while you talk in chat: a walkthrough step, or a file and line range (highlighted with the code around it). Opens the PR in the reviewer if it is not open.",
+  input: z.object({
+    pr: PrRef,
+    step: z.string().optional(),
+    path: z.string().optional(),
+    side: z.enum(["LEFT", "RIGHT"]).default("RIGHT"),
+    line: z.number().int().positive().optional(),
+    end_line: z.number().int().positive().optional(),
+  }),
+  handler: (ctx, { pr, step, path, side, line, end_line }) => {
+    summary(ctx.db, pr);
+    if (step && !stepRows(ctx.db, pr).some((s) => s.id === step)) throw new OpError("not_found", `step ${step} not found in ${pr}`);
+    if (path && !fileRows(ctx.db, pr).some((f) => f.path === path)) throw new OpError("invalid_input", `${path} is not changed in ${pr}`);
+    if (!step && !(path && line)) throw new OpError("invalid_input", "give step, or path and line");
+    ctx.emit("reviews", { pr, action: "focus", step, path, side, line, end_line: end_line ?? line });
+    return { pr, focused: step ?? `${path}:${line}` };
+  },
+});
+
+const GUIDE = `# Reviewing a PR with Hank
+
+The reviewer is a living document: Hank reads it in hankquarters while talking to you in Claude Code.
+
+1. **Open** — \`review.open {pr: "owner/repo#123"}\` (or a PR URL). Read the code from a local checkout.
+2. **Write the walkthrough** — \`review.set_walkthrough {pr, overview, steps}\`. The overview says what the PR does
+   and how to read it. Steps go in reading order; each is prose, or a range of a changed file:
+   \`{id: "compile", title, body, path, match: "def compile_rules(", end_match: "return sql"}\`
+   or \`{..., match: "class Standard", lines: 40}\`. Prefer \`match\` over line numbers: it is checked against
+   the file at the PR head and follows the code across pushes. Removed code: \`side: "LEFT"\`.
+3. **Verify** — every write returns a report per step: \`where\`, the \`first\` and \`last\` line of code it landed
+   on, changed lines and comments in range, and \`warnings\`. Read it; fix any step that landed wrong.
+   \`dry_run: true\` checks without saving. \`review.walkthrough {pr}\` reads the report back at any time.
+4. **Keep it current** — change one step with \`review.set_step\` (only the fields that change; \`after\` reorders),
+   drop one with \`review.remove_step\`. After pushing a fix, call \`review.open {pr, refresh: true}\`: steps,
+   threads and drafts move to the new lines. Steps whose code could not be found are \`stale\`; re-point them.
+5. **Talk** — point Hank's screen with \`review.focus {pr, step}\` or \`{pr, path, line, end_line}\`. His questions
+   arrive on the \`questions\` event topic (\`kind: "review"\`) and in \`review.questions\`; answer with
+   \`review.comment {thread, text}\`. Comments for GitHub go in \`review.draft\`; only Hank posts them.
+`;
+
+export const reviewGuide = defineOp({
+  name: "review.guide",
+  description: "How to write and maintain a PR walkthrough for Hank: which ops to call, in what order, and how to check the result.",
+  input: z.object({}),
+  handler: () => ({ guide: GUIDE }),
 });
 
 export const reviewCheckStep = defineOp({
@@ -729,6 +1002,11 @@ export const reviewOps = [
   reviewDiff,
   reviewContext,
   reviewSetWalkthrough,
+  reviewSetStep,
+  reviewRemoveStep,
+  reviewWalkthrough,
+  reviewFocus,
+  reviewGuide,
   reviewCheckStep,
   reviewComment,
   reviewResolve,

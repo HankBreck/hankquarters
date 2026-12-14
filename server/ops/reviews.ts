@@ -75,16 +75,18 @@ export type ReviewDraft = {
   created_at: string;
 };
 
-export type ReviewStop = {
+export type ReviewStep = {
   id: string;
-  path: string;
-  start_line: number;
-  end_line: number;
   title: string;
-  why: string;
-  look_for: string;
+  body: string;
+  path: string | null;
+  side: Side | null;
+  start_line: number | null;
+  end_line: number | null;
   done: number;
 };
+
+export type Walkthrough = { overview: string; updated_at: string };
 
 export type Review = {
   pr: PrSummary & { body: string };
@@ -93,7 +95,8 @@ export type Review = {
   gh_threads: GhThreadRow[];
   threads: ReviewThread[];
   drafts: ReviewDraft[];
-  stops: ReviewStop[];
+  walkthrough: Walkthrough | null;
+  steps: ReviewStep[];
   /** Open PRs in the same stack, bottom first, including this one. */
   stack: { key: string; number: number; title: string }[];
 };
@@ -217,6 +220,7 @@ async function syncDetail(ctx: OpContext, repo: string, number: number): Promise
       ]);
     }
     reanchor(ctx.db, key, pr.head_sha);
+    ctx.db.run("DELETE FROM pr_blobs WHERE repo = ? AND sha NOT IN (SELECT coalesce(synced_sha, '') FROM prs WHERE repo = ?) AND sha != ?", [repo, repo, pr.head_sha]);
     ctx.db.run("UPDATE prs SET synced_at = ?, synced_sha = ? WHERE key = ?", [now(), pr.head_sha, key]);
   })();
   diffCache.delete(key);
@@ -315,13 +319,36 @@ function stackOf(db: Database, pr: PrSummary) {
   return chain.length > 1 ? chain.map(({ key, number, title }) => ({ key, number, title })) : [];
 }
 
-/** The anchor's line must be in the diff, so it can be drawn and later posted to GitHub. */
-function anchor(db: Database, key: string, path: string, side: Side, line: number, start_line: number | undefined) {
+function cachedBlob(db: Database, repo: string, sha: string, path: string): string[] | undefined {
+  const row = db.query<{ text: string }, [string, string, string]>("SELECT text FROM pr_blobs WHERE repo = ? AND sha = ? AND path = ?").get(repo, sha, path);
+  return row?.text.split("\n");
+}
+
+/**
+ * The anchor's line must be in the diff, so it can be drawn and later posted to GitHub. Local
+ * threads (`context`) may also sit on an unchanged line of the new file outside the hunks.
+ */
+function anchor(db: Database, key: string, path: string, side: Side, line: number, start_line: number | undefined, context = false) {
   const file = fileRows(db, key).find((f) => f.path === path);
   if (!file) throw new OpError("invalid_input", `${path} is not changed in ${key}`);
   const hunks = parsePatch(file.patch ?? "");
-  const text = lineAt(hunks, side, line);
-  if (text === undefined) throw new OpError("invalid_input", `${side} line ${line} of ${path} is not in the diff; pick a line inside a hunk, or leave out path for a comment on the whole PR`);
+  let text = lineAt(hunks, side, line);
+  if (text === undefined && context && side === "RIGHT") {
+    const pr = summary(db, key);
+    const lines = cachedBlob(db, pr.repo, pr.synced_sha ?? pr.head_sha, path) ?? [];
+    if (line <= lines.length) {
+      if (start_line !== undefined && start_line > line) throw new OpError("invalid_input", `start_line ${start_line} must be at or above line ${line}`);
+      return lines[line - 1]!;
+    }
+  }
+  if (text === undefined) {
+    throw new OpError(
+      "invalid_input",
+      context
+        ? `${side} line ${line} of ${path} is not in the diff or the shown context; pick a changed line, or leave out path for a comment on the whole PR`
+        : `${side} line ${line} of ${path} is not in the diff, and GitHub only takes comments on lines in the diff`,
+    );
+  }
   if (start_line !== undefined && (start_line > line || lineAt(hunks, side, start_line) === undefined)) {
     throw new OpError("invalid_input", `start_line ${start_line} must be in the same diff, at or above line ${line}`);
   }
@@ -352,8 +379,11 @@ function readReview(ctx: OpContext, key: string, viewer: string): Review {
       "SELECT id, path, side, line, start_line, body, author, outdated, created_at FROM review_drafts WHERE pr = ? AND submitted_at IS NULL ORDER BY id",
     )
     .all(key);
-  const stops = db.query<ReviewStop, [string]>("SELECT id, path, start_line, end_line, title, why, look_for, done FROM review_stops WHERE pr = ? ORDER BY position").all(key);
-  return { pr, viewer, files, gh_threads, threads, drafts, stops, stack: stackOf(db, pr) };
+  const steps = db
+    .query<ReviewStep, [string]>("SELECT id, title, body, path, side, start_line, end_line, done FROM review_steps WHERE pr = ? ORDER BY position")
+    .all(key);
+  const walkthrough = db.query<Walkthrough, [string]>("SELECT overview, updated_at FROM review_walkthroughs WHERE pr = ?").get(key);
+  return { pr, viewer, files, gh_threads, threads, drafts, walkthrough, steps, stack: stackOf(db, pr) };
 }
 
 function threadPr(db: Database, thread: number) {
@@ -404,7 +434,7 @@ export const reviewList = defineOp({
 export const reviewOpen = defineOp({
   name: "review.open",
   description:
-    "Fetch a PR's files and GitHub threads into the reviewer (any PR, not only listed ones) and return its review: files, threads, drafts and reading plan. Call this first when reviewing a PR with Hank. Pass refresh to fetch again even if nothing changed.",
+    "Fetch a PR's files and GitHub threads into the reviewer (any PR, not only listed ones) and return its review: files, threads, drafts and walkthrough. Call this first when reviewing a PR with Hank. Pass refresh to fetch again even if nothing changed.",
   input: z.object({ pr: PrRef, refresh: z.boolean().default(false) }),
   handler: async (ctx, { pr, refresh }) => {
     const [repo, number] = pr.split("#") as [string, string];
@@ -419,7 +449,7 @@ export const reviewOpen = defineOp({
 
 export const reviewGet = defineOp({
   name: "review.get",
-  description: "Read a PR's review as it stands: files, GitHub threads, Hank and Claude's threads, unsent drafts, reading plan and stack.",
+  description: "Read a PR's review as it stands: files, GitHub threads, Hank and Claude's threads, unsent drafts, walkthrough and stack.",
   input: z.object({ pr: PrRef }),
   handler: async (ctx, { pr }) => readReview(ctx, pr, await ctx.github.viewer()),
 });
@@ -431,57 +461,97 @@ export const reviewDiff = defineOp({
   handler: ({ db }, { pr }) => renderDiff(db, pr),
 });
 
-export const reviewSetPlan = defineOp({
-  name: "review.set_plan",
-  description:
-    "Set the reading plan for a PR: the few stops in the diff worth Hank's attention, in reading order. Each stop is a line range in the new file with why it matters and what to look for; Hank sees them beside the diff and jumps between them. Replaces the previous plan; stops that keep their id keep their done tick.",
-  input: z.object({
-    pr: PrRef,
-    stops: z
-      .array(
-        z.object({
-          id: z.string().regex(/^[\w.-]{1,64}$/),
-          path: z.string(),
-          start_line: z.number().int().positive(),
-          end_line: z.number().int().positive(),
-          title: z.string().min(1).max(200),
-          why: z.string().max(4000),
-          look_for: z.string().max(4000).default(""),
-        }),
-      )
-      .max(50),
-    notify: Notify,
-  }),
-  handler: (ctx, { pr, stops, notify }) => {
-    const { title } = summary(ctx.db, pr);
-    const paths = new Set(fileRows(ctx.db, pr).map((f) => f.path));
-    for (const s of stops) {
-      if (!paths.has(s.path)) throw new OpError("invalid_input", `${s.path} is not changed in ${pr}`);
-      if (s.end_line < s.start_line) throw new OpError("invalid_input", `stop ${s.id} ends before it starts`);
+export const reviewContext = defineOp({
+  name: "review.context",
+  description: "Lines of a changed file as it is at the PR's head, highlighted, for showing unchanged code around the hunks.",
+  input: z.object({ pr: PrRef, path: z.string(), from: z.number().int().positive(), to: z.number().int().positive() }),
+  handler: async (ctx, { pr, path, from, to }) => {
+    const row = summary(ctx.db, pr);
+    const file = fileRows(ctx.db, pr).find((f) => f.path === path);
+    if (!file || file.status === "removed") throw new OpError("not_found", `${path} has no new version in ${pr}`);
+    const sha = row.synced_sha ?? row.head_sha;
+    let lines = cachedBlob(ctx.db, row.repo, sha, path);
+    if (!lines) {
+      const text = await ctx.github.contents(row.repo, sha, path).catch((err) => {
+        throw new OpError("conflict", `could not fetch ${path} from GitHub: ${err.message ?? err}`);
+      });
+      ctx.db.run("INSERT OR REPLACE INTO pr_blobs (repo, sha, path, text) VALUES (?, ?, ?, ?)", [row.repo, sha, path, text]);
+      lines = text.split("\n");
     }
-    ctx.db.transaction(() => {
-      const done = new Set(ctx.db.query<{ id: string }, [string]>("SELECT id FROM review_stops WHERE pr = ? AND done = 1").all(pr).map((r) => r.id));
-      ctx.db.run("DELETE FROM review_stops WHERE pr = ?", [pr]);
-      stops.forEach((s, i) =>
-        ctx.db.run("INSERT INTO review_stops (pr, id, position, path, start_line, end_line, title, why, look_for, done) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-          pr, s.id, i, s.path, s.start_line, s.end_line, s.title, s.why, s.look_for, done.has(s.id) ? 1 : 0,
-        ]),
-      );
-    })();
-    ctx.emit("reviews", { pr, action: "plan" });
-    if (notify) ctx.emit("notify", { title, body: notify, route: `reviews?pr=${encodeURIComponent(pr)}` });
-    return { pr, stops: stops.length };
+    // A file ending in a newline splits into a last empty string that is not a line.
+    const total = lines.at(-1) === "" ? lines.length - 1 : lines.length;
+    const start = Math.min(from, total + 1);
+    const end = Math.min(to, total, start + 4999);
+    const highlight = highlighterFor(path);
+    return { path, total, from: start, lines: lines.slice(start - 1, end).map(highlight) };
   },
 });
 
-export const reviewCheckStop = defineOp({
-  name: "review.check_stop",
-  description: "Mark a reading-plan stop as read or unread.",
+export const reviewSetWalkthrough = defineOp({
+  name: "review.set_walkthrough",
+  description:
+    "Write the guided walkthrough of a PR that Hank reads in the reviewer: a markdown overview (what the PR does and why, how to read it), then steps in reading order. A step about code names a changed file and a line range (new-file lines, or `side: LEFT` for removed code); Hank sees the range highlighted with the code around it, plus every comment on those lines. Steps without a path are prose. Replaces the previous walkthrough; steps that keep their id keep Hank's done tick.",
+  input: z.object({
+    pr: PrRef,
+    overview: z.string().max(40_000).default(""),
+    steps: z
+      .array(
+        z.object({
+          id: z.string().regex(/^[\w.-]{1,64}$/),
+          title: z.string().min(1).max(200),
+          body: z.string().max(20_000).describe("Markdown: why this code matters, what it does, what to look for."),
+          path: z.string().optional(),
+          side: z.enum(["LEFT", "RIGHT"]).default("RIGHT"),
+          start_line: z.number().int().positive().optional(),
+          end_line: z.number().int().positive().optional(),
+        }),
+      )
+      .max(80),
+    notify: Notify,
+  }),
+  handler: (ctx, { pr, overview, steps, notify }) => {
+    const { title } = summary(ctx.db, pr);
+    const files = new Map(fileRows(ctx.db, pr).map((f) => [f.path, f]));
+    const ids = new Set<string>();
+    for (const s of steps) {
+      if (ids.has(s.id)) throw new OpError("invalid_input", `duplicate step id ${s.id}`);
+      ids.add(s.id);
+      if (s.path === undefined) continue;
+      const file = files.get(s.path);
+      if (!file) throw new OpError("invalid_input", `step ${s.id}: ${s.path} is not changed in ${pr}; steps can point only at changed files`);
+      if (s.side === "LEFT" && file.status === "added") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is new, so it has no LEFT side`);
+      if (s.side === "RIGHT" && file.status === "removed") throw new OpError("invalid_input", `step ${s.id}: ${s.path} is deleted, so use side LEFT`);
+      if (s.start_line === undefined || s.end_line === undefined || s.end_line < s.start_line) {
+        throw new OpError("invalid_input", `step ${s.id}: a step on a file needs start_line <= end_line`);
+      }
+    }
+    ctx.db.transaction(() => {
+      const done = new Set(ctx.db.query<{ id: string }, [string]>("SELECT id FROM review_steps WHERE pr = ? AND done = 1").all(pr).map((r) => r.id));
+      ctx.db.run("DELETE FROM review_steps WHERE pr = ?", [pr]);
+      steps.forEach((s, i) =>
+        ctx.db.run("INSERT INTO review_steps (pr, id, position, title, body, path, side, start_line, end_line, done) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+          pr, s.id, i, s.title, s.body, s.path ?? null, s.path ? s.side : null, s.start_line ?? null, s.end_line ?? null, done.has(s.id) ? 1 : 0,
+        ]),
+      );
+      ctx.db.run(
+        "INSERT INTO review_walkthroughs (pr, overview, updated_at) VALUES (?, ?, ?) ON CONFLICT (pr) DO UPDATE SET overview = excluded.overview, updated_at = excluded.updated_at",
+        [pr, overview, now()],
+      );
+    })();
+    ctx.emit("reviews", { pr, action: "walkthrough" });
+    if (notify) ctx.emit("notify", { title, body: notify, route: `reviews?pr=${encodeURIComponent(pr)}` });
+    return { pr, steps: steps.length };
+  },
+});
+
+export const reviewCheckStep = defineOp({
+  name: "review.check_step",
+  description: "Mark a walkthrough step as read or unread.",
   input: z.object({ pr: PrRef, id: z.string(), done: z.boolean() }),
   handler: (ctx, { pr, id, done }) => {
-    const { changes } = ctx.db.run("UPDATE review_stops SET done = ? WHERE pr = ? AND id = ?", [done ? 1 : 0, pr, id]);
-    if (!changes) throw new OpError("not_found", `stop ${id} not found in ${pr}`);
-    ctx.emit("reviews", { pr, action: "stop" });
+    const { changes } = ctx.db.run("UPDATE review_steps SET done = ? WHERE pr = ? AND id = ?", [done ? 1 : 0, pr, id]);
+    if (!changes) throw new OpError("not_found", `step ${id} not found in ${pr}`);
+    ctx.emit("reviews", { pr, action: "step" });
     return { pr, id, done };
   },
 });
@@ -511,7 +581,7 @@ export const reviewComment = defineOp({
         let lineText: string | null = null;
         if (input.path !== undefined) {
           if (input.line === undefined) throw new OpError("invalid_input", "a thread on a file needs a line");
-          lineText = anchor(db, pr.key, input.path, input.side, input.line, input.start_line);
+          lineText = anchor(db, pr.key, input.path, input.side, input.line, input.start_line, true);
         }
         const res = db.run(
           "INSERT INTO review_threads (pr, path, side, line, start_line, line_text, sha, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -657,8 +727,9 @@ export const reviewOps = [
   reviewOpen,
   reviewGet,
   reviewDiff,
-  reviewSetPlan,
-  reviewCheckStop,
+  reviewContext,
+  reviewSetWalkthrough,
+  reviewCheckStep,
   reviewComment,
   reviewResolve,
   reviewQuestions,

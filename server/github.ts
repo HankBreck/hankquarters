@@ -43,6 +43,8 @@ export interface GitHub {
   search(query: string): Promise<GhPr[]>;
   pr(repo: string, number: number): Promise<{ pr: GhPr; threads: GhThread[] }>;
   files(repo: string, number: number): Promise<GhFile[]>;
+  /** A file's text at a commit. */
+  contents(repo: string, sha: string, path: string): Promise<string>;
   submitReview(repo: string, number: number, review: GhReview): Promise<{ url: string }>;
 }
 
@@ -83,7 +85,7 @@ function toPr(n: any): GhPr {
 // launchd starts the daemon with a minimal PATH that leaves out Homebrew.
 const GH_PATH = process.env.PATH + ":/opt/homebrew/bin:/usr/local/bin";
 
-async function gh(args: string[], input?: string): Promise<any> {
+async function gh(args: string[], input?: string, raw = false): Promise<any> {
   const bin = Bun.which("gh", { PATH: GH_PATH });
   if (!bin) throw new Error("the GitHub CLI (gh) is not installed");
   const proc = Bun.spawn([bin, ...args], {
@@ -94,6 +96,7 @@ async function gh(args: string[], input?: string): Promise<any> {
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code !== 0) throw new Error(err.trim() || `gh exited with ${code}`);
+  if (raw) return out;
   return out ? JSON.parse(out) : null;
 }
 
@@ -135,6 +138,8 @@ export function ghCli(): GitHub {
         patch: f.patch ?? null,
       }));
     },
+    contents: (repo, sha, path) =>
+      gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`], undefined, true),
     async submitReview(repo, number, review) {
       const res = await gh(["api", `repos/${repo}/pulls/${number}/reviews`, "--method", "POST", "--input", "-"], JSON.stringify(review));
       return { url: res.html_url };

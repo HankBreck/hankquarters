@@ -1598,8 +1598,166 @@ html.capture body {
   cursor: default;
 }
 
-.review-diff .diff-row.in-stop {
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+.review-diff .diff-row.in-step,
+.review-diff .step-l .sp:first-child,
+.review-diff .step-r .sp:last-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+  background-image: linear-gradient(color-mix(in srgb, var(--accent) 7%, transparent), color-mix(in srgb, var(--accent) 7%, transparent));
+}
+
+.review-diff .sel-l .sp:first-child,
+.review-diff .sel-r .sp:last-child {
+  background-image: linear-gradient(color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 22%, transparent));
+}
+
+.review-diff .r-split {
+  display: flex;
+}
+
+.sp {
+  flex: 1 1 50%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sp + .sp {
+  border-left: 1px solid var(--separator);
+}
+
+.mode-split .sp {
+  display: flex;
+}
+
+/* Lines are single, so a negative indent scrolls the code while the line numbers stay put. */
+.mode-split .sp code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-indent: calc(-1 * var(--sx-r));
+}
+
+.mode-split .sp:first-child code {
+  text-indent: calc(-1 * var(--sx-l));
+}
+
+.mode-split .sp .ln,
+.mode-split .sp .mk {
+  flex: none;
+}
+
+.sp-add { background-color: var(--add-bg); }
+.sp-del { background-color: var(--del-bg); }
+.sp-empty { background-color: var(--fill); }
+
+.mode-split .diff-row .ln {
+  width: 44px;
+}
+
+.review-diff .expander {
+  cursor: pointer;
+}
+
+.review-diff .expander:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.expand-mark {
+  display: inline-block;
+  width: 20px;
+  margin-left: -28px;
+  margin-right: 8px;
+  text-align: center;
+  font-weight: 700;
+}
+
+.expand-count {
+  margin-left: 10px;
+  color: var(--text-2);
+}
+
+.diff-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--separator);
+}
+
+.diff-bar-step {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.diff-bar-step .stack-num {
+  margin-right: 8px;
+  font-weight: 400;
+}
+
+.diff-bar .tool-button {
+  padding: 0 8px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.segmented.small {
+  flex: none;
+  margin: 0;
+}
+
+.segmented.small button {
+  flex: none;
+  padding: 0 10px;
+}
+
+.link-button {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+}
+
+.rt-chip {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--fill-strong);
+  color: var(--text-2);
+}
+
+.walk-overview {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--fill);
+  font-size: 13px;
+}
+
+.walk-overview.collapsed {
+  max-height: 64px;
+  overflow: hidden;
+  mask-image: linear-gradient(black 60%, transparent);
+}
+
+.step-comments {
+  margin-top: 10px;
+}
+
+.step-comments .thread-item {
+  margin-left: -8px;
+}
+
+.comment-summary {
+  display: flex;
+  justify-content: space-between;
+  padding: 2px 2px 6px;
+  font-size: 12px;
+  color: var(--text-2);
 }
 
 .review-diff .diff-row.sel:not(.r-thread) {
@@ -1842,7 +2000,7 @@ html.capture body {
 }
 
 .stop-body {
-  margin: 6px 0 0 46px;
+  margin: 6px 0 0 28px;
   font-size: 12.5px;
 }
 

@@ -9,6 +9,8 @@ export const RowKind = {
   Add: 3,
   Del: 4,
   Thread: 5,
+  /** A side-by-side row whose HTML already holds both halves. */
+  Split: 6,
 } as const;
 
 export type RowKind = (typeof RowKind)[keyof typeof RowKind];

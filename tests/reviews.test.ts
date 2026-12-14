@@ -41,6 +41,7 @@ const github: GitHub = {
   search: async (q) => (q.includes("author:@me") && !q.includes("-author") ? fake.prs : []),
   pr: async (_repo, number) => ({ pr: { ...fake.prs.find((p) => p.number === number)!, body: "Why this change" }, threads: [] }),
   files: async (_repo, number) => fake.files.get(number) ?? [],
+  contents: async () => "import x\none()\ntwo()\nrenamed()\nextra()\nkeep()\nafter_a()\nafter_b()\n",
   submitReview: async (_repo, _number, review) => {
     fake.submitted.push(review);
     return { url: "https://github.com/acme/widgets/pull/2#review" };
@@ -122,4 +123,28 @@ test("Hank's question reaches Claude and clears once answered; drafts post to Gi
   expect(res.body.result.comments).toBe(1);
   expect(fake.submitted[0]).toMatchObject({ commit_id: "sha-2b", event: "COMMENT", comments: [{ path: "src/app.py", line: 2, side: "LEFT", body: "Was old() still used?" }] });
   expect((await op("review.get", { pr: "acme/widgets#2" })).body.result.drafts).toEqual([]);
+});
+
+test("context comes from the file at the head, Hank can ask about it, but only diff lines can become GitHub comments", async () => {
+  const ctx = (await op("review.context", { pr: "acme/widgets#2", path: "src/app.py", from: 7, to: 100 })).body.result;
+  expect(ctx).toMatchObject({ total: 8, from: 7 });
+  expect(ctx.lines).toEqual(["after_a()", "after_b()"]);
+  expect((await op("review.comment", { pr: "acme/widgets#2", path: "src/app.py", line: 8, text: "Why here?", author: "hank" })).status).toBe(200);
+  const draft = await op("review.draft", { pr: "acme/widgets#2", path: "src/app.py", line: 8, body: "x" });
+  expect(draft.status).toBe(400);
+  expect(draft.body.error.message).toContain("GitHub only takes comments on lines in the diff");
+});
+
+test("walkthrough steps point at changed files only, and keep Hank's tick when Claude rewrites them", async () => {
+  const step = { id: "core", title: "Core", body: "Read this", path: "src/app.py", start_line: 1, end_line: 6 };
+  expect((await op("review.set_walkthrough", { pr: "acme/widgets#2", steps: [{ ...step, path: "src/other.py" }] })).status).toBe(400);
+  await op("review.set_walkthrough", { pr: "acme/widgets#2", overview: "Why", steps: [step] });
+  await op("review.check_step", { pr: "acme/widgets#2", id: "core", done: true });
+  await op("review.set_walkthrough", { pr: "acme/widgets#2", overview: "Why, revised", steps: [{ id: "intro", title: "Intro", body: "Prose only" }, step] });
+  const review = (await op("review.get", { pr: "acme/widgets#2" })).body.result;
+  expect(review.walkthrough.overview).toBe("Why, revised");
+  expect(review.steps.map((s: any) => [s.id, s.path, s.done])).toEqual([
+    ["intro", null, 0],
+    ["core", "src/app.py", 1],
+  ]);
 });

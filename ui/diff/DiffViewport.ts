@@ -11,6 +11,7 @@ const KIND_CLASS: Record<RowKind, string> = {
   [RowKind.Add]: "r-add",
   [RowKind.Del]: "r-del",
   [RowKind.Thread]: "r-thread",
+  [RowKind.Split]: "r-split",
 };
 
 const MARK: Record<RowKind, string> = {
@@ -20,6 +21,7 @@ const MARK: Record<RowKind, string> = {
   [RowKind.Add]: "+",
   [RowKind.Del]: "-",
   [RowKind.Thread]: "",
+  [RowKind.Split]: "",
 };
 
 export type ViewportOptions = {
@@ -190,7 +192,7 @@ export class DiffViewport {
     } else if (kind === RowKind.File && (oldNo || newNo)) {
       // File rows carry the file's added and removed line counts in the number slots.
       node.innerHTML = `<span class="file-name">${html}</span><span class="file-stat"><span class="plus">+${oldNo}</span> <span class="minus">−${newNo}</span></span>`;
-    } else if (kind === RowKind.File || kind === RowKind.Hunk) {
+    } else if (kind === RowKind.File || kind === RowKind.Hunk || kind === RowKind.Split) {
       node.innerHTML = html;
     } else {
       node.innerHTML = `<span class="ln">${oldNo || ""}</span><span class="ln">${newNo || ""}</span><span class="mk">${MARK[kind]}</span><code>${html}</code>`;

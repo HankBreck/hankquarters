@@ -898,10 +898,17 @@ function ReviewPane({
     }
   }
 
-  const stepKeys = useRef({ next: () => {}, prev: () => {} });
+  const stepKeys = useRef<Record<"next" | "prev" | "toggle" | "complete", () => unknown>>({ next: () => {}, prev: () => {}, toggle: () => {}, complete: () => {} });
+  const markStep = (step: WalkthroughStep, done: boolean) => doc && call("review.check_step", { walkthrough: doc.id, id: step.id, done });
   stepKeys.current = {
     next: () => stepIndex < steps.length - 1 && goToStep(stepIndex + 1),
     prev: () => stepIndex > 0 && goToStep(stepIndex - 1),
+    toggle: () => activeStep && markStep(activeStep, !activeStep.done),
+    complete: () => {
+      if (!activeStep) return steps.length && goToStep(0);
+      if (!activeStep.done) markStep(activeStep, true);
+      if (stepIndex < steps.length - 1) goToStep(stepIndex + 1);
+    },
   };
 
   // Steps move from anywhere in the reviewer, not only the focused diff, unless Hank is typing.
@@ -910,9 +917,12 @@ function ReviewPane({
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (!host.current?.offsetParent) return;
       const t = e.target as HTMLElement;
-      if (t.closest("input, textarea, select, [contenteditable=true], .palette")) return;
+      // A focused button would otherwise take Return and Space for itself; dialogs keep them.
+      if (t.closest("input, textarea, select, [contenteditable=true], .palette, .sheet")) return;
       if (e.key === "ArrowRight" || e.key === "]") stepKeys.current.next();
       else if (e.key === "ArrowLeft" || e.key === "[") stepKeys.current.prev();
+      else if (e.key === "Enter") stepKeys.current.toggle();
+      else if (e.key === " ") stepKeys.current.complete();
       else return;
       e.preventDefault();
     };
@@ -923,7 +933,7 @@ function ReviewPane({
   function onDiffKey(e: React.KeyboardEvent) {
     if (e.key === "ArrowDown" || e.key === "j") moveLine(1);
     else if (e.key === "ArrowUp" || e.key === "k") moveLine(-1);
-    else if (e.key === "Enter") composer.current?.focus();
+    else if (e.key === "Enter" && sel) composer.current?.focus();
     else if (e.key === "Escape") setSel(undefined);
     else return;
     e.preventDefault();
@@ -1454,7 +1464,11 @@ function WalkthroughList({
                   role="checkbox"
                   aria-checked={!!s.done}
                   className="check"
-                  onMouseDown={(e) => e.stopPropagation()}
+                  tabIndex={-1}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
                   onClick={() => call("review.check_step", { walkthrough: doc.id, id: s.id, done: !s.done })}
                 />
                 <span className="stop-num">{i + 1}</span>
@@ -1487,7 +1501,7 @@ function WalkthroughList({
           </div>
         );
       })}
-      <div className="composer-hint">← and → move between steps, across PRs</div>
+      <div className="composer-hint">← and → move between steps, across PRs · Return marks the step read · Space marks it and moves on</div>
     </div>
   );
 }

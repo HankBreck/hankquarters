@@ -24,10 +24,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { appHome, CANDIDATE_PORT, LIVE_PORT, REPO_ROOT } from "../server/config.ts";
 import { appliedMigrations, backupDb, dbPath, migrationFiles, snapshotDb } from "../server/db.ts";
+import { APP_NAME, INSTALL_PATH } from "../shell/build.ts";
 
 const LABEL = "com.hankquarters.daemon";
 const RELEASES_KEPT = 5;
@@ -241,6 +243,36 @@ if (await waitForRelease(LIVE_PORT, release, 20_000)) {
   const back = await waitForRelease(LIVE_PORT, previous.split("/").pop()!, 20_000);
   console.error(back ? "✗ Rolled back to the previous release." : "✗ Rollback did not come up either. Logs: " + join(home, "logs"));
   process.exit(1);
+}
+
+// 5. The desktop shell changes rarely; rebuild and reinstall it only when its inputs change.
+step("Desktop app");
+const shellDir = join(releaseDir, "shell");
+const shellInputs = files.filter((f) => f.startsWith("shell/")).sort();
+const shellHash = createHash("sha256");
+for (const f of shellInputs) shellHash.update(f).update(await Bun.file(join(releaseDir, f)).bytes());
+const hash = shellHash.digest("hex");
+const hashFile = join(home, "shell.hash");
+const installedHash = existsSync(hashFile) ? (await Bun.file(hashFile).text()).trim() : "";
+if (hash === installedHash && existsSync(INSTALL_PATH)) {
+  console.log("  unchanged");
+} else {
+  try {
+    run(["bun", "install", "--frozen-lockfile"], shellDir);
+    if (!existsSync(join(shellDir, "node_modules", "electron", "dist"))) run(["node", "node_modules/electron/install.js"], shellDir);
+    const wasRunning = tryRun(["pgrep", "-x", APP_NAME], home) !== undefined;
+    if (wasRunning) {
+      tryRun(["osascript", "-e", `tell application "${APP_NAME}" to quit`], home);
+      await Bun.sleep(500);
+    }
+    run(["bun", "build.ts", "--install"], shellDir);
+    writeFileSync(hashFile, hash);
+    rmSync(join(shellDir, "node_modules"), { recursive: true, force: true });
+    run(["open", "-a", INSTALL_PATH], home);
+    console.log(`  installed ${INSTALL_PATH}${wasRunning ? " and relaunched it" : " and opened it"}`);
+  } catch (err) {
+    console.error(`  ! desktop app not updated; the live instance is fine.\n${String(err)}`);
+  }
 }
 
 step("Prune old releases");

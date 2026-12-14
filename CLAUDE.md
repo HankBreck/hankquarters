@@ -30,6 +30,21 @@ Never point a dev instance at the live data directory.
 - CLI: `hq ops`, `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
 
+## Desktop app
+
+`shell/` is an Electron app (`/Applications/Hankquarters.app`) that opens native windows onto the
+daemon's UI: vibrancy sidebar, inset traffic lights, native menus and context menus, a menu bar
+item with today's open count, ⌥⇧Space quick capture, notifications from `notify` events, and
+pop-out windows. The UI reaches native features only through `window.hqDesktop` (`ui/lib/desktop.ts`)
+and must keep working in a plain browser without it.
+
+- UI changes need no app rebuild: the window reloads when the daemon's release changes.
+- `hq upgrade` rebuilds and reinstalls the app only when files under `shell/` change.
+- `bun run shell:dev` opens a dev copy of the app against the dev instance (port 4801). Add
+  `--remote-debugging-port=9333` to the electron command to inspect it over CDP.
+- Design for a Mac app, not a page: system font and metrics, no hover-reveal controls, keyboard
+  first, native context menus for row actions, optimistic updates, views stay mounted.
+
 ## Diff rendering
 
 Diffs are a flat row list built by the daemon (`server/diff/rows.ts`) and drawn by

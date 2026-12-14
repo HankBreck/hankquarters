@@ -98,5 +98,11 @@ export function useOp<T>(name: string, input: unknown, topics: string[]) {
     return () => offs.forEach((off) => off());
   }, [refetch, topics.join(",")]);
 
-  return { data, error, refetch };
+  /** Applies a change locally before the server confirms it; any later event refetches the truth. */
+  const mutate = useCallback((update: (current: T) => T) => {
+    latest.current++;
+    setData((current) => (current === undefined ? current : update(current)));
+  }, []);
+
+  return { data, error, refetch, mutate };
 }

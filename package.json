@@ -9,7 +9,8 @@
     "dev": "bun run scripts/dev.ts",
     "start": "bun run server/main.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "shell:dev": "bun shell/build.ts && HQ_URL=http://127.0.0.1:4801 shell/node_modules/.bin/electron shell"
   },
   "dependencies": {
     "react": "^19.3.1",

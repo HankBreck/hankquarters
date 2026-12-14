@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Row } from "../../server/diff/rows.ts";
+import { Toolbar } from "../components/Toolbar.tsx";
 import { DiffViewport } from "../diff/DiffViewport.ts";
 
 const SIZES = [5_000, 50_000, 200_000];
@@ -132,29 +133,29 @@ export function DiffBench() {
   }
 
   return (
-    <div className="diff-bench">
-      <header className="view-header">
-        <h1>Diff bench</h1>
-        <div className="actions">
-          {SIZES.map((n) => (
-            <button key={n} disabled={busy} onClick={() => load(n)}>
-              Load {n.toLocaleString()} rows
-            </button>
-          ))}
-          <button disabled={busy || !metrics} onClick={jumpTest}>
-            Jump test (300 random positions)
+    <div className="page">
+      <Toolbar title="Diff Bench" subtitle="Virtualized diff viewport">
+        {SIZES.map((n) => (
+          <button key={n} className="tool-button" disabled={busy} onClick={() => load(n)}>
+            {n >= 1000 ? `${n / 1000}k` : n} rows
           </button>
-          <button disabled={busy || !metrics} onClick={scrollTest}>
-            Scroll test (top → bottom, 4s)
-          </button>
-        </div>
-      </header>
-      {metrics && (
-        <pre className="metrics" data-testid="metrics">
-          {JSON.stringify(metrics, null, 2)}
-        </pre>
-      )}
-      <div ref={host} className="diff-host" />
+        ))}
+        <span className="toolbar-sep" />
+        <button className="tool-button" disabled={busy || !metrics} onClick={jumpTest}>
+          Jump test
+        </button>
+        <button className="tool-button" disabled={busy || !metrics} onClick={scrollTest}>
+          Scroll test
+        </button>
+      </Toolbar>
+      <div className="diff-bench">
+        {metrics && (
+          <pre className="metrics selectable" data-testid="metrics">
+            {JSON.stringify(metrics, null, 2)}
+          </pre>
+        )}
+        <div ref={host} className="diff-host" />
+      </div>
     </div>
   );
 }

@@ -3,7 +3,11 @@
     "target": "ESNext",
     "module": "Preserve",
     "moduleResolution": "bundler",
-    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "lib": [
+      "ESNext",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "jsx": "react-jsx",
     "strict": true,
     "noUncheckedIndexedAccess": true,
@@ -11,7 +15,21 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
-    "types": ["bun"]
+    "types": [
+      "bun"
+    ]
   },
-  "include": ["server", "ui", "cli", "scripts", "tests"]
+  "include": [
+    "server",
+    "ui",
+    "cli",
+    "scripts",
+    "tests",
+    "shell/src",
+    "shell/*.ts"
+  ],
+  "exclude": [
+    "shell/node_modules",
+    "shell/dist"
+  ]
 }

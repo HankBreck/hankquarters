@@ -1404,6 +1404,11 @@ function WalkthroughList({
   onOverview: (id: string) => void;
 }) {
   const [overviewOpen, setOverviewOpen] = useState(false);
+  const activeRow = useRef<HTMLDivElement>(null);
+  // The pane is rebuilt when a step opens another PR, so the list would otherwise start at the top.
+  useEffect(() => {
+    activeRow.current?.scrollIntoView({ block: "nearest" });
+  }, [active, doc?.id]);
   if (!doc) {
     return (
       <div className="note-list-empty">
@@ -1458,7 +1463,7 @@ function WalkthroughList({
                 )}
               </>
             )}
-            <div className={i === active ? "stop selected" : onThisPr || !s.pr ? "stop" : "stop elsewhere"} onMouseDown={() => i !== active && onGo(i)}>
+            <div ref={i === active ? activeRow : undefined} className={i === active ? "stop selected" : onThisPr || !s.pr ? "stop" : "stop elsewhere"} onMouseDown={() => i !== active && onGo(i)}>
               <div className="stop-head">
                 <button
                   role="checkbox"

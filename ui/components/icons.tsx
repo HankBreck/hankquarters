@@ -9,6 +9,13 @@ const base = {
   strokeLinejoin: "round" as const,
 };
 
+export const SidebarIcon = () => (
+  <svg {...base}>
+    <rect x="1.5" y="2.5" width="13" height="11" rx="2.5" />
+    <path d="M6 2.5v11M3.5 5.5h1M3.5 7.5h1" />
+  </svg>
+);
+
 export const TodayIcon = () => (
   <svg {...base}>
     <rect x="2" y="2.5" width="12" height="11" rx="2.5" />

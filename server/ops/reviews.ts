@@ -714,7 +714,7 @@ export type WalkthroughDoc = {
   title: string;
   overview: string;
   updated_at: string;
-  prs: { key: string; repo: string; number: number; title: string }[];
+  prs: { key: string; repo: string; number: number; title: string; note: string }[];
   steps: WalkthroughStep[];
 };
 
@@ -723,8 +723,8 @@ export type WalkthroughSummary = { id: string; title: string; updated_at: string
 function readWalkthrough(db: Database, id: string): WalkthroughDoc {
   const head = db.query<{ title: string; overview: string; updated_at: string }, [string]>("SELECT title, overview, updated_at FROM walkthroughs WHERE id = ?").get(id)!;
   const prs = db
-    .query<{ key: string; repo: string; number: number; title: string }, [string]>(
-      "SELECT p.key, p.repo, p.number, p.title FROM walkthrough_prs w JOIN prs p ON p.key = w.pr WHERE w.walkthrough = ? ORDER BY w.position",
+    .query<{ key: string; repo: string; number: number; title: string; note: string }, [string]>(
+      "SELECT p.key, p.repo, p.number, p.title, w.note FROM walkthrough_prs w JOIN prs p ON p.key = w.pr WHERE w.walkthrough = ? ORDER BY w.position",
     )
     .all(id);
   const steps = stepRows(db, id).map(({ anchor_text: _, sha: __, ...s }) => ({
@@ -768,7 +768,12 @@ export const reviewSetWalkthrough = defineOp({
   input: z.object({
     id: WalkthroughId.optional(),
     title: z.string().min(1).max(200).optional(),
-    prs: z.array(PrRef).min(1).max(80).optional().describe("The PRs covered, in reading order (e.g. a stack, bottom first)."),
+    prs: z
+      .array(z.union([PrRef, z.object({ pr: PrRef, note: z.string().max(10_000) })]))
+      .min(1)
+      .max(80)
+      .optional()
+      .describe("The PRs covered, in reading order (e.g. a stack, bottom first). Give `{pr, note}` to add a short markdown note on what the PR does and how to read it, shown above its steps; keep code ranges in steps."),
     pr: PrRef.optional().describe("Shorthand for a walkthrough of one PR: id and prs become this PR, and title its title."),
     overview: z.string().max(40_000).default(""),
     steps: z.array(StepInput).max(300),
@@ -777,7 +782,9 @@ export const reviewSetWalkthrough = defineOp({
   }),
   handler: async (ctx, input) => {
     const { overview, steps, dry_run, notify } = input;
-    const prs = input.prs ?? (input.pr ? [input.pr] : undefined);
+    const entries = input.prs?.map((p) => (typeof p === "string" ? { pr: p, note: "" } : p)) ?? (input.pr ? [{ pr: input.pr, note: "" }] : undefined);
+    const prs = entries?.map((e) => e.pr);
+    const notes = new Map(entries?.map((e) => [e.pr, e.note]));
     const id = input.id ?? input.pr;
     if (!prs || !id) throw new OpError("invalid_input", "give id, title and prs (or pr, for a walkthrough of one PR)");
     if (input.pr) await ensureSynced(ctx, [input.pr]);
@@ -801,7 +808,7 @@ export const reviewSetWalkthrough = defineOp({
         "INSERT INTO walkthroughs (id, title, overview, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title, overview = excluded.overview, updated_at = excluded.updated_at",
         [id, title, overview, now()],
       );
-      order.forEach((pr, i) => ctx.db.run("INSERT INTO walkthrough_prs (walkthrough, pr, position) VALUES (?, ?, ?)", [id, pr, i]));
+      order.forEach((pr, i) => ctx.db.run("INSERT INTO walkthrough_prs (walkthrough, pr, position, note) VALUES (?, ?, ?, ?)", [id, pr, i, notes.get(pr) ?? ""]));
       resolved.forEach((r, i) => writeStep(ctx.db, id, r, i, done.has(r.input.id)));
     })();
     ctx.emit("reviews", { walkthrough: id, action: "walkthrough" });

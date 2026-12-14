@@ -142,7 +142,7 @@ test("a walkthrough spans a stack: steps name their PR, and Hank's ticks survive
   const doc = (step: object) => ({
     id: "stack",
     title: "The stack",
-    prs: ["acme/widgets#1", "acme/widgets#2"],
+    prs: [{ pr: "acme/widgets#1", note: "Read the base first" }, "acme/widgets#2"],
     overview: "Why",
     steps: [{ id: "intro", title: "Intro", body: "Prose only" }, { id: "base", pr: "acme/widgets#1", title: "Base", body: "", path: "src/base.py", match: "def base", lines: 2 }, step],
   });
@@ -158,6 +158,7 @@ test("a walkthrough spans a stack: steps name their PR, and Hank's ticks survive
   await op("review.check_step", { walkthrough: "stack", id: "base", done: true });
   await op("review.set_walkthrough", doc({ ...core, pr: "acme/widgets#2" }));
   const seen = (await op("review.get", { pr: "acme/widgets#2" })).body.result.walkthroughs[0];
+  expect(seen.prs.map((p: any) => p.note)).toEqual(["Read the base first", ""]);
   expect(seen.steps.map((s: any) => [s.id, s.done])).toEqual([
     ["intro", 0],
     ["base", 1],

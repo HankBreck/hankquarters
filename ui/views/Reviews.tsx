@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Row, RowKind } from "../../server/diff/rows.ts";
 import type { GhThreadRow, PrSummary, Review, ReviewDiff, ReviewDraft, ReviewThread, WalkthroughDoc, WalkthroughStep, WalkthroughSummary } from "../../server/ops/reviews.ts";
+import { SidebarIcon } from "../components/icons.tsx";
 import { Splitter, useStoredWidth } from "../components/Splitter.tsx";
 import { Toolbar } from "../components/Toolbar.tsx";
 import { DiffViewport } from "../diff/DiffViewport.ts";
@@ -55,6 +56,8 @@ export function Reviews() {
   const [key, setKey] = useState(() => routeParams().pr ?? localStorage.getItem("hq.reviews.selected") ?? undefined);
   const [focus, setFocus] = useState(() => routeParams().focus);
   const [listWidth, setListWidth] = useStoredWidth("hq.reviews.listWidth", 270);
+  const [listHidden, setListHidden] = useState(() => localStorage.getItem("hq.reviews.listHidden") === "1");
+  useEffect(() => localStorage.setItem("hq.reviews.listHidden", listHidden ? "1" : "0"), [listHidden]);
   const [filter, setFilter] = useState("");
   const [opening, setOpening] = useState<string>();
 
@@ -103,7 +106,13 @@ export function Reviews() {
     }
   }
 
-  useCommands([{ id: "reviews-sync", title: "Sync Pull Requests", group: "Reviews", run: sync }], []);
+  useCommands(
+    [
+      { id: "reviews-sync", title: "Sync Pull Requests", group: "Reviews", run: sync },
+      { id: "reviews-list", title: "Show or Hide Pull Request List", group: "Reviews", run: () => setListHidden((h) => !h) },
+    ],
+    [],
+  );
 
   const rows = useMemo(() => listRows(list?.prs ?? [], filter), [list, filter]);
   const current = list?.prs.find((p) => p.key === key);
@@ -134,6 +143,9 @@ export function Reviews() {
   return (
     <div className="page">
       <Toolbar title="Reviews" subtitle={current ? `${current.repo.split("/")[1]}#${current.number}` : undefined}>
+        <button className={listHidden ? "tool-button icon" : "tool-button icon selected"} onClick={() => setListHidden(!listHidden)} title={listHidden ? "Show Pull Request List" : "Hide Pull Request List"}>
+          <SidebarIcon />
+        </button>
         <span className={list?.sync.error ? "sync-label error" : "sync-label"} title={list?.sync.error ?? undefined}>
           {syncLabel}
         </span>
@@ -141,8 +153,8 @@ export function Reviews() {
           Sync
         </button>
       </Toolbar>
-      <div className="review-layout" style={{ gridTemplateColumns: `${listWidth}px 1fr` }}>
-        <div className="pr-list-pane">
+      <div className="review-layout" style={{ gridTemplateColumns: listHidden ? "1fr" : `${listWidth}px 1fr` }}>
+        <div className="pr-list-pane" hidden={listHidden}>
           <Splitter width={listWidth} onChange={setListWidth} initial={270} min={180} max={520} edge="right" />
           <label className="search-field">
             <input
@@ -1330,12 +1342,19 @@ function WalkthroughList({
         return (
           <div key={s.id}>
             {newPr && p && (
-              <div className={onThisPr ? "walk-pr here" : "walk-pr"} title={p.title}>
-                <span className="mono">
-                  {p.repo.split("/")[1]}#{p.number}
-                </span>{" "}
-                {p.title}
-              </div>
+              <>
+                <div className={onThisPr ? "walk-pr here" : "walk-pr"} title={p.title} onMouseDown={() => !onThisPr && onGo(i)}>
+                  <span className="mono">
+                    {p.repo.split("/")[1]}#{p.number}
+                  </span>{" "}
+                  {p.title}
+                </div>
+                {onThisPr && p.note && (
+                  <div className="walk-pr-note md">
+                    <Markdown source={p.note} />
+                  </div>
+                )}
+              </>
             )}
             <div className={i === active ? "stop selected" : onThisPr || !s.pr ? "stop" : "stop elsewhere"} onMouseDown={() => i !== active && onGo(i)}>
               <div className="stop-head">

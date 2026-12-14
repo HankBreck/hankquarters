@@ -1,5 +1,5 @@
 import { type ComponentType, type ReactNode, useEffect, useMemo, useState } from "react";
-import { CanvasIcon, DiffIcon, NotesIcon, ReviewIcon, TodayIcon } from "./components/icons.tsx";
+import { CanvasIcon, DiffIcon, NotesIcon, ReviewIcon, SidebarIcon, TodayIcon } from "./components/icons.tsx";
 import { Palette } from "./components/Palette.tsx";
 import { onEvent, useConnected } from "./lib/api.ts";
 import { runCommand, useCommands } from "./lib/commands.ts";
@@ -37,6 +37,21 @@ export function App() {
 function Workspace({ route, setRoute }: { route: ReturnType<typeof parseRoute>; setRoute: (r: ReturnType<typeof parseRoute>) => void }) {
   const connected = useConnected();
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(() => localStorage.getItem("hq.sidebarHidden") === "1");
+  const toggleSidebar = () => setSidebarHidden((h) => !h);
+  useEffect(() => localStorage.setItem("hq.sidebarHidden", sidebarHidden ? "1" : "0"), [sidebarHidden]);
+
+  // ⌃⌘S is the Mac shortcut for showing and hiding a sidebar.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey && e.ctrlKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        toggleSidebar();
+      }
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, []);
   // Views stay mounted after their first visit, so switching back is instant and keeps scroll and selection.
   const [visited, setVisited] = useState(() => new Set([route.id]));
   const active = VIEWS.find((v) => v.id === route.id) ?? VIEWS[0]!;
@@ -100,6 +115,8 @@ function Workspace({ route, setRoute }: { route: ReturnType<typeof parseRoute>; 
     return () => removeEventListener("keydown", onKey);
   }, []);
 
+  useCommands([{ id: "toggle-sidebar", title: "Show or Hide Sidebar", group: "View", shortcut: "⌃⌘S", run: toggleSidebar }], []);
+
   useCommands(
     VIEWS.flatMap((v, i) => [
       { id: `go:${v.id}`, title: `Go to ${v.label}`, group: "Navigate", shortcut: i < 9 ? `⌘${i + 1}` : undefined, run: () => go(v.id) },
@@ -113,8 +130,13 @@ function Workspace({ route, setRoute }: { route: ReturnType<typeof parseRoute>; 
   const sections = useMemo(() => [...new Set(VIEWS.map((v) => v.section))], []);
 
   return (
-    <div className={route.popout ? "shell popout" : "shell"}>
+    <div className={`shell${route.popout ? " popout" : ""}${sidebarHidden && !route.popout ? " sidebar-hidden" : ""}${isDesktop ? " in-app" : ""}`}>
       {!route.popout && (
+        <button className="sidebar-toggle" onClick={toggleSidebar} title={sidebarHidden ? "Show Sidebar (⌃⌘S)" : "Hide Sidebar (⌃⌘S)"}>
+          <SidebarIcon />
+        </button>
+      )}
+      {!route.popout && !sidebarHidden && (
         <nav className="sidebar">
           <div className="sidebar-drag" />
           {sections.map((section) => (

@@ -29,7 +29,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { appHome, CANDIDATE_PORT, LIVE_PORT, REPO_ROOT } from "../server/config.ts";
 import { appliedMigrations, backupDb, dbPath, migrationFiles, snapshotDb } from "../server/db.ts";
-import { APP_NAME, INSTALL_PATH } from "../shell/build.ts";
+import { APP_NAME, INSTALL_PATH } from "../shell/constants.ts";
 
 const LABEL = "com.hankquarters.daemon";
 const RELEASES_KEPT = 5;

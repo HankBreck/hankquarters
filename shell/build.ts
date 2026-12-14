@@ -5,10 +5,9 @@
 import { packager } from "@electron/packager";
 import { cpSync, existsSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { APP_NAME, INSTALL_PATH } from "./constants.ts";
 
 const SHELL = import.meta.dir;
-export const APP_NAME = "Hankquarters";
-export const INSTALL_PATH = `/Applications/${APP_NAME}.app`;
 
 export async function bundle() {
   const result = await Bun.build({

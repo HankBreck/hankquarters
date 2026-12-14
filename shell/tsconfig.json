@@ -1,5 +1,5 @@
 {
   "extends": "../tsconfig.json",
-  "include": ["src", "build.ts", "make-icon.ts", "../ui/lib/bridge.ts"],
+  "include": ["src", "build.ts", "make-icon.ts", "constants.ts", "../ui/lib/bridge.ts"],
   "exclude": ["node_modules", "dist"]
 }

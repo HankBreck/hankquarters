@@ -1,4 +1,4 @@
-import type { DesktopBridge, MenuItem } from "../../shell/src/preload.ts";
+import type { DesktopBridge, MenuItem } from "./bridge.ts";
 
 declare global {
   interface Window {

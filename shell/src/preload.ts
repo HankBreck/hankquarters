@@ -1,16 +1,15 @@
 import { contextBridge, ipcRenderer } from "electron";
-
-export type MenuItem = { id?: string; label?: string; enabled?: boolean; checked?: boolean; separator?: boolean };
+import type { DesktopBridge, MenuItem } from "../../ui/lib/bridge.ts";
 
 /** The only native surface the UI can reach. The UI also runs in a plain browser, without it. */
-const bridge = {
+const bridge: DesktopBridge = {
   accentColor: ipcRenderer.sendSync("accent-color") as string,
-  contextMenu: (items: MenuItem[]): Promise<string | null> => ipcRenderer.invoke("context-menu", items),
-  setViews: (views: { id: string; label: string }[]) => ipcRenderer.send("set-views", views),
-  openWindow: (hash: string) => ipcRenderer.send("open-window", hash),
+  contextMenu: (items: MenuItem[]) => ipcRenderer.invoke("context-menu", items),
+  setViews: (views) => ipcRenderer.send("set-views", views),
+  openWindow: (hash) => ipcRenderer.send("open-window", hash),
   hideCapture: () => ipcRenderer.send("hide-capture"),
-  notify: (title: string, body: string) => ipcRenderer.send("notify", { title, body }),
-  onCommand: (listener: (command: string) => void): (() => void) => {
+  notify: (title, body) => ipcRenderer.send("notify", { title, body }),
+  onCommand: (listener) => {
     const handler = (_: unknown, command: string) => listener(command);
     ipcRenderer.on("command", handler);
     return () => {
@@ -18,7 +17,5 @@ const bridge = {
     };
   },
 };
-
-export type DesktopBridge = typeof bridge;
 
 contextBridge.exposeInMainWorld("hqDesktop", bridge);

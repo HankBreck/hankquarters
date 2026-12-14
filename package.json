@@ -10,6 +10,7 @@
     "start": "bun run server/main.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
+    "typecheck:shell": "tsc --noEmit -p shell",
     "shell:dev": "bun shell/build.ts && HQ_URL=http://127.0.0.1:4801 shell/node_modules/.bin/electron shell"
   },
   "dependencies": {

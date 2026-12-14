@@ -24,12 +24,6 @@
     "ui",
     "cli",
     "scripts",
-    "tests",
-    "shell/src",
-    "shell/*.ts"
-  ],
-  "exclude": [
-    "shell/node_modules",
-    "shell/dist"
+    "tests"
   ]
 }

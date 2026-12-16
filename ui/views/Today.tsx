@@ -1,26 +1,58 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { Todo } from "../../server/ops/todos.ts";
+import {
+  dueLabel,
+  groupTodos,
+  localDate,
+  parseDue,
+  parseRemind,
+  placeTodo,
+  PRIORITIES,
+  remindLabel,
+  SECTIONS,
+  type Priority,
+  type Section,
+} from "../../server/todo-plan.ts";
 import { Toolbar } from "../components/Toolbar.tsx";
 import { call, useOp } from "../lib/api.ts";
 import { useCommands } from "../lib/commands.ts";
 import { contextMenu } from "../lib/desktop.ts";
+import type { MenuItem } from "../lib/bridge.ts";
 
 type Lists = { today: Todo[]; backlog: Todo[] };
-type ListName = keyof Lists;
+type Field = "text" | "due" | "remind";
+type Drop = { id: number; section: Section; index: number };
 
 const DRAFT_KEY = "hq.today.draft";
-const other = (list: ListName): ListName => (list === "today" ? "backlog" : "today");
+const PRIORITY_MARK: Record<Priority, string> = { none: "", low: "!", medium: "!!", high: "!!!" };
+const PRIORITY_LABEL: Record<Priority, string> = { none: "None", low: "Low", medium: "Medium", high: "High" };
+const DRAG_THRESHOLD = 4;
+
+/** Re-renders every minute so Today, Overdue and reminder labels follow the clock. */
+function useMinute() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(t);
+  }, []);
+  return now;
+}
 
 export function Today() {
   const { data, error, refetch, mutate } = useOp<Lists>("todos.list", {}, ["todos"]);
   // The draft survives reloads, including the one an upgrade triggers.
   const [draft, setDraftState] = useState(() => localStorage.getItem(DRAFT_KEY) ?? "");
   const [selected, setSelected] = useState<number>();
-  const [editing, setEditing] = useState<number>();
+  const [editing, setEditing] = useState<{ id: number; field: Field }>();
+  const [drop, setDrop] = useState<Drop>();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const now = useMinute();
+  const today = localDate(now);
 
-  const all = data ? [...data.today, ...data.backlog] : [];
+  const groups = groupTodos(data ? [...data.today, ...data.backlog] : [], today);
+  const shown = SECTIONS.filter((s) => s.id === "today" || s.id === "nodate" || groups[s.id].length > 0);
+  const all = shown.flatMap((s) => groups[s.id]);
 
   const setDraft = (v: string) => {
     setDraftState(v);
@@ -42,19 +74,18 @@ export function Today() {
     backlog: lists.backlog.map((t) => (t.id === id ? { ...t, ...fields } : t)),
   });
 
-  const toggle = (t: Todo) =>
-    change(patch(t.id, { done_at: t.done_at ? null : new Date().toISOString() }), "todos.update", { id: t.id, done: !t.done_at });
+  const update = (t: Todo, fields: Partial<Todo>, input: Record<string, unknown>) =>
+    change(patch(t.id, fields), "todos.update", { id: t.id, ...input });
 
-  const move = (t: Todo) =>
-    change(
-      (lists) => ({
-        ...lists,
-        [t.list]: lists[t.list].filter((x) => x.id !== t.id),
-        [other(t.list)]: [...lists[other(t.list)], { ...t, list: other(t.list) }],
-      }),
-      "todos.update",
-      { id: t.id, list: other(t.list) },
-    );
+  const toggle = (t: Todo) => update(t, { done_at: t.done_at ? null : new Date().toISOString() }, { done: !t.done_at });
+  const setPriority = (t: Todo, priority: Priority) => update(t, { priority }, { priority });
+  const setDue = (t: Todo, due_date: string | null) => update(t, { due_date }, { due: due_date });
+  const setRemind = (t: Todo, remind_at: string | null) => update(t, { remind_at, reminded_at: null }, { remind: remind_at });
+
+  const move = (t: Todo) => {
+    const list = t.list === "today" ? "backlog" : "today";
+    update(t, { list }, { list });
+  };
 
   const remove = (t: Todo) => {
     const index = all.findIndex((x) => x.id === t.id);
@@ -66,13 +97,38 @@ export function Today() {
     );
   };
 
-  const rename = (t: Todo, text: string) => {
+  const finishEdit = () => {
     setEditing(undefined);
     listRef.current?.focus();
-    if (text.trim() && text !== t.text) change(patch(t.id, { text }), "todos.update", { id: t.id, text });
   };
 
-  async function add(list: ListName) {
+  const rename = (t: Todo, text: string) => {
+    finishEdit();
+    if (text.trim() && text !== t.text) update(t, { text }, { text });
+  };
+
+  /** Puts a todo at `index` of `section`'s other todos, taking that section's date or list. */
+  function place(t: Todo, section: Section, items: Todo[], index: number) {
+    const to = placeTodo(t, section, items, index, today);
+    const input: Record<string, unknown> = { position: to.position };
+    if (to.due_date !== t.due_date) input.due = to.due_date;
+    if (to.list !== t.list) input.list = to.list;
+    update(t, to, input);
+  }
+
+  /** ⌘↑ / ⌘↓ within a section; in a dated section only among todos due the same day. */
+  function nudge(t: Todo, by: -1 | 1) {
+    const section = shown.find((s) => groups[s.id].includes(t))!.id;
+    const byDate = section === "overdue" || section === "upcoming";
+    const peers = groups[section].filter((x) => !byDate || x.due_date === t.due_date);
+    const index = peers.indexOf(t);
+    const others = peers.filter((x) => x !== t);
+    const target = index + by;
+    if (target < 0 || target > others.length) return;
+    place(t, section, others, target);
+  }
+
+  async function add(list: "today" | "backlog") {
     if (!draft.trim()) return;
     const text = draft;
     setDraft("");
@@ -99,10 +155,16 @@ export function Today() {
     if (editing !== undefined) return;
     const index = all.findIndex((t) => t.id === selected);
     const current = all[index];
-    if (e.key === "ArrowDown") setSelected(all[Math.min(index + 1, all.length - 1)]?.id);
+    const priority = PRIORITIES[Number(e.key)];
+    if (e.metaKey && e.key === "ArrowUp" && current) nudge(current, -1);
+    else if (e.metaKey && e.key === "ArrowDown" && current) nudge(current, 1);
+    else if (e.key === "ArrowDown") setSelected(all[Math.min(index + 1, all.length - 1)]?.id);
     else if (e.key === "ArrowUp") setSelected(all[Math.max(index - 1, 0)]?.id);
     else if (e.key === " " && current) toggle(current);
-    else if (e.key === "Enter" && current) setEditing(current.id);
+    else if (e.key === "Enter" && current) setEditing({ id: current.id, field: "text" });
+    else if (e.key === "d" && current && !e.metaKey) setEditing({ id: current.id, field: "due" });
+    else if (e.key === "r" && current && !e.metaKey) setEditing({ id: current.id, field: "remind" });
+    else if (priority && current && !e.metaKey && !e.altKey) setPriority(current, priority);
     else if (e.key === "Backspace" && e.metaKey && current) remove(current);
     else if (e.key === "Escape") setSelected(undefined);
     else return;
@@ -111,37 +173,204 @@ export function Today() {
 
   async function onRowMenu(e: React.MouseEvent, t: Todo) {
     setSelected(t.id);
-    const picked = await contextMenu(e, [
+    const items: MenuItem[] = [
       { id: "toggle", label: t.done_at ? "Mark as Not Done" : "Mark as Done" },
       { id: "edit", label: "Edit" },
+      { separator: true },
+      {
+        label: "Priority",
+        submenu: PRIORITIES.map((p) => ({ id: `priority:${p}`, label: PRIORITY_LABEL[p], checked: t.priority === p })),
+      },
+      {
+        label: "Due",
+        submenu: [
+          { id: "due:today", label: "Today" },
+          { id: "due:tomorrow", label: "Tomorrow" },
+          { id: "due:next week", label: "Next Week" },
+          { separator: true },
+          { id: "due-other", label: "Other Date…" },
+          { id: "due:", label: "No Due Date", enabled: !!t.due_date },
+        ],
+      },
+      {
+        label: "Remind Me",
+        submenu: [
+          { id: "remind:15m", label: "In 15 Minutes" },
+          { id: "remind:1h", label: "In 1 Hour" },
+          { id: "remind:evening", label: "This Evening" },
+          { id: "remind:tomorrow 9am", label: "Tomorrow Morning" },
+          { separator: true },
+          { id: "remind-other", label: "Other Time…" },
+          { id: "remind:", label: "No Reminder", enabled: !!t.remind_at },
+        ],
+      },
       { id: "move", label: t.list === "today" ? "Move to Backlog" : "Move to Today" },
       { separator: true },
       { id: "delete", label: "Delete" },
-    ]);
-    if (picked === "toggle") toggle(t);
-    if (picked === "edit") setEditing(t.id);
-    if (picked === "move") move(t);
-    if (picked === "delete") remove(t);
+    ];
+    const picked = await contextMenu(e, items);
+    if (!picked) return;
+    const [action, arg = ""] = picked.split(/:(.*)/);
+    if (action === "toggle") toggle(t);
+    if (action === "edit") setEditing({ id: t.id, field: "text" });
+    if (action === "priority") setPriority(t, arg as Priority);
+    if (action === "due") setDue(t, parseDue(arg) ?? null);
+    if (action === "due-other") setEditing({ id: t.id, field: "due" });
+    if (action === "remind") setRemind(t, parseRemind(arg) ?? null);
+    if (action === "remind-other") setEditing({ id: t.id, field: "remind" });
+    if (action === "move") move(t);
+    if (action === "delete") remove(t);
+  }
+
+  /** Drag starts once the pointer has moved a few pixels, so a plain click still just selects. */
+  function onRowPointerDown(e: React.PointerEvent<HTMLDivElement>, t: Todo) {
+    if (e.button !== 0 || editing?.id === t.id || (e.target as HTMLElement).closest("button, input")) return;
+    const el = e.currentTarget;
+    const startY = e.clientY;
+    let target: Drop | undefined;
+    el.setPointerCapture(e.pointerId);
+    const onMove = (m: PointerEvent) => {
+      if (!target && Math.abs(m.clientY - startY) < DRAG_THRESHOLD) return;
+      document.body.classList.add("dragging-todo");
+      target = dropTarget(t.id, m.clientY);
+      setDrop(target);
+    };
+    const onUp = () => {
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onCancel);
+      document.body.classList.remove("dragging-todo");
+      setDrop(undefined);
+      if (target) place(t, target.section, groups[target.section].filter((x) => x.id !== t.id), target.index);
+    };
+    const onCancel = () => {
+      target = undefined;
+      onUp();
+    };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onCancel);
+  }
+
+  function dropTarget(id: number, y: number): Drop | undefined {
+    const sections = [...(listRef.current?.querySelectorAll<HTMLElement>("[data-section]") ?? [])];
+    const el = sections.findLast((s) => s.getBoundingClientRect().top <= y) ?? sections[0];
+    if (!el) return undefined;
+    const rows = [...el.querySelectorAll<HTMLElement>("[data-id]")].filter((r) => Number(r.dataset.id) !== id);
+    const index = rows.filter((r) => {
+      const rect = r.getBoundingClientRect();
+      return rect.top + rect.height / 2 < y;
+    }).length;
+    return { id, section: el.dataset.section as Section, index };
   }
 
   useEffect(() => {
     if (selected !== undefined && !all.some((t) => t.id === selected)) setSelected(undefined);
   }, [data]);
 
-  const openToday = data?.today.filter((t) => !t.done_at).length ?? 0;
+  const openToday = groups.today.filter((t) => !t.done_at).length + groups.overdue.length;
+
+  function dropIndicator(section: Section, others: Todo[], index: number) {
+    const moving = all.find((t) => t.id === drop!.id)!;
+    const to = placeTodo(moving, section, others, index, today);
+    const label = to.due_date !== moving.due_date ? (to.due_date ? dueLabel(to.due_date, today) : "No date") : "";
+    return (
+      <div className="todo-drop" key="drop">
+        {label && <span className="todo-drop-label">{label}</span>}
+      </div>
+    );
+  }
+
+  function renderRow(t: Todo, section: Section) {
+    const isEditing = (field: Field) => editing?.id === t.id && editing.field === field;
+    return (
+      <div
+        key={t.id}
+        data-id={t.id}
+        className={`todo-row${t.id === selected ? " selected" : ""}${t.done_at ? " done" : ""}${drop?.id === t.id ? " dragging" : ""}`}
+        onMouseDown={() => setSelected(t.id)}
+        onPointerDown={(e) => onRowPointerDown(e, t)}
+        onDoubleClick={() => setEditing({ id: t.id, field: "text" })}
+        onContextMenu={(e) => onRowMenu(e, t)}
+      >
+        <button
+          role="checkbox"
+          aria-checked={!!t.done_at}
+          className="check"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={() => toggle(t)}
+        />
+        {t.priority !== "none" && (
+          <span className={`todo-priority priority-${t.priority}`} title={`${PRIORITY_LABEL[t.priority]} priority`}>
+            {PRIORITY_MARK[t.priority]}
+          </span>
+        )}
+        {isEditing("text") ? (
+          <input
+            className="todo-edit"
+            autoFocus
+            defaultValue={t.text}
+            onBlur={(e) => rename(t, e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") rename(t, e.currentTarget.value);
+              if (e.key === "Escape") rename(t, t.text);
+            }}
+          />
+        ) : (
+          <span className="todo-text">{t.text}</span>
+        )}
+        {isEditing("due") ? (
+          <WhenField
+            initial={t.due_date ?? ""}
+            placeholder="Due: tomorrow, +3, fri, dec 24"
+            parse={(s) => parseDue(s)}
+            describe={(v) => (v ? dueLabel(v, today) : "No due date")}
+            onDone={(v) => {
+              finishEdit();
+              if (v !== undefined && v !== t.due_date) setDue(t, v);
+            }}
+          />
+        ) : (
+          t.due_date &&
+          section !== "today" && (
+            <span className={`todo-chip${section === "overdue" ? " overdue" : ""}`}>{dueLabel(t.due_date, today)}</span>
+          )
+        )}
+        {isEditing("remind") ? (
+          <WhenField
+            initial=""
+            placeholder="Remind: 10m, 3pm, tomorrow 9am"
+            parse={(s) => parseRemind(s)}
+            describe={(v) => (v ? remindLabel(v, now) : "No reminder")}
+            onDone={(v) => {
+              finishEdit();
+              if (v !== undefined && v !== t.remind_at) setRemind(t, v);
+            }}
+          />
+        ) : (
+          t.remind_at && (
+            <span className={`todo-chip remind${t.reminded_at ? " fired" : ""}`} title="Reminder">
+              ⏰ {remindLabel(t.remind_at, now)}
+            </span>
+          )
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="page">
       <Toolbar
         title="Today"
-        subtitle={new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}
+        subtitle={now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}
       />
       <div className="page-body">
         <div className="todo-page">
           <input
             ref={inputRef}
             className="field todo-input"
-            placeholder="New todo — Return for Today, ⇧Return for Backlog"
+            placeholder="New todo — Return for Today, ⇧Return for No Date"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -154,50 +383,79 @@ export function Today() {
           />
           {error && <p className="error">{error}</p>}
           <div className="todo-lists" ref={listRef} tabIndex={0} onKeyDown={onListKey}>
-            {(["today", "backlog"] as const).map((list) => (
-              <div key={list} className="todo-group">
-                <div className="group-heading">
-                  {list === "today" ? "Today" : "Backlog"}
-                  {list === "today" && openToday > 0 && <span className="group-count">{openToday}</span>}
-                </div>
-                {data?.[list].length === 0 && <div className="todo-empty">{list === "today" ? "All clear." : "Nothing parked."}</div>}
-                {data?.[list].map((t) => (
-                  <div
-                    key={t.id}
-                    className={`todo-row${t.id === selected ? " selected" : ""}${t.done_at ? " done" : ""}`}
-                    onMouseDown={() => setSelected(t.id)}
-                    onDoubleClick={() => setEditing(t.id)}
-                    onContextMenu={(e) => onRowMenu(e, t)}
-                  >
-                    <button
-                      role="checkbox"
-                      aria-checked={!!t.done_at}
-                      className="check"
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={() => toggle(t)}
-                    />
-                    {editing === t.id ? (
-                      <input
-                        className="todo-edit"
-                        autoFocus
-                        defaultValue={t.text}
-                        onBlur={(e) => rename(t, e.target.value)}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === "Enter") rename(t, e.currentTarget.value);
-                          if (e.key === "Escape") rename(t, t.text);
-                        }}
-                      />
-                    ) : (
-                      <span className="todo-text">{t.text}</span>
-                    )}
+            {shown.map(({ id: section, title }) => {
+              const items = groups[section];
+              const others = drop ? items.filter((t) => t.id !== drop.id) : items;
+              const dropHere = drop?.section === section;
+              return (
+                <div key={section} className="todo-group" data-section={section}>
+                  <div className="group-heading">
+                    {title}
+                    {section === "today" && openToday > 0 && <span className="group-count">{openToday}</span>}
                   </div>
-                ))}
-              </div>
-            ))}
+                  {items.length === 0 && !dropHere && (
+                    <div className="todo-empty">{section === "today" ? "All clear." : "Nothing parked."}</div>
+                  )}
+                  {items.map((t) => (
+                    <Fragment key={t.id}>
+                      {dropHere && t.id !== drop.id && others.indexOf(t) === drop.index && dropIndicator(section, others, drop.index)}
+                      {renderRow(t, section)}
+                    </Fragment>
+                  ))}
+                  {dropHere && drop.index === others.length && dropIndicator(section, others, drop.index)}
+                </div>
+              );
+            })}
           </div>
+          <p className="todo-hints">
+            Return edit · D due date · R reminder · 0–3 priority · ⌘↑ ⌘↓ reorder · drag to move
+          </p>
         </div>
       </div>
     </div>
+  );
+}
+
+/** A one-line field for a date or time typed in words, showing what it reads as it is typed. */
+function WhenField<T extends string | null>({
+  initial,
+  placeholder,
+  parse,
+  describe,
+  onDone,
+}: {
+  initial: string;
+  placeholder: string;
+  parse: (text: string) => T | undefined;
+  describe: (value: T) => string;
+  onDone: (value: T | undefined) => void;
+}) {
+  const [text, setText] = useState(initial);
+  const closed = useRef(false);
+  const value = parse(text);
+  const close = (v: T | undefined) => {
+    if (closed.current) return;
+    closed.current = true;
+    onDone(v);
+  };
+  return (
+    <span className="when-field">
+      <input
+        className="when-input"
+        autoFocus
+        placeholder={placeholder}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => close(value)}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === "Enter" && value !== undefined) close(value);
+          if (e.key === "Escape") close(undefined);
+        }}
+      />
+      <span className={`when-preview${value === undefined ? " invalid" : ""}`}>
+        {value === undefined ? "?" : describe(value)}
+      </span>
+    </span>
   );
 }

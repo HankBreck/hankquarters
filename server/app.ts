@@ -5,6 +5,7 @@ import { openDb } from "./db.ts";
 import { type GitHub, ghCli } from "./github.ts";
 import { handleMcp } from "./mcp.ts";
 import { buildRegistry } from "./ops/index.ts";
+import { fireReminders } from "./ops/todos.ts";
 import { OpError, type OpContext, type Registry } from "./ops/registry.ts";
 
 export type AppOptions = {
@@ -106,6 +107,15 @@ export function startApp(opts: AppOptions): App {
   // A failed background sync is kept for review.list to show; it must not take the daemon down.
   const pollSync = () => registry.call(ctx, "review.sync", {}).catch(() => undefined);
   const timers = opts.pollGitHub ? [setTimeout(pollSync, 3_000), setInterval(pollSync, 5 * 60_000)] : [];
+  const sweepReminders = () => {
+    try {
+      fireReminders(ctx);
+    } catch (err) {
+      console.error("reminders:", err);
+    }
+  };
+  sweepReminders();
+  timers.push(setInterval(sweepReminders, 5_000));
 
   return {
     server,

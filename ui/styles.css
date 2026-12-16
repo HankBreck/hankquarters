@@ -393,6 +393,95 @@ button {
   padding: 0;
 }
 
+.todo-row {
+  user-select: none;
+}
+
+.todo-row.dragging {
+  opacity: 0.4;
+}
+
+body.dragging-todo,
+body.dragging-todo * {
+  cursor: grabbing !important;
+}
+
+.todo-drop {
+  position: relative;
+  height: 2px;
+  margin: -1px 8px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+
+.todo-drop-label {
+  position: absolute;
+  right: 0;
+  top: -9px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: var(--accent);
+  color: white;
+}
+
+.todo-priority {
+  flex: none;
+  font-weight: 700;
+  letter-spacing: -1px;
+}
+
+.priority-low { color: #64d2ff; }
+.priority-medium { color: #ff9f0a; }
+.priority-high { color: #ff453a; }
+
+.todo-chip {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.todo-chip.overdue { color: #ff453a; }
+.todo-chip.remind.fired { color: var(--text-3); }
+
+.todo-lists:focus-within .todo-row.selected .todo-priority,
+.todo-lists:focus-within .todo-row.selected .todo-chip {
+  color: white;
+}
+
+.when-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.when-input {
+  width: 190px;
+  border: none;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--content-bg);
+  outline: none;
+}
+
+.when-preview {
+  font-size: 12px;
+  min-width: 60px;
+}
+
+.when-preview.invalid { opacity: 0.6; }
+
+.todo-hints {
+  margin-top: 18px;
+  padding: 0 8px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
 /* ---------- notes ---------- */
 
 .notes {

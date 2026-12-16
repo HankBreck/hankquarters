@@ -338,24 +338,26 @@ function followDaemon() {
 
 // ---------- IPC from the preload bridge ----------
 
-type MenuItem = { id?: string; label?: string; enabled?: boolean; checked?: boolean; separator?: boolean };
+type MenuItem = { id?: string; label?: string; enabled?: boolean; checked?: boolean; separator?: boolean; submenu?: MenuItem[] };
 
 ipcMain.handle("context-menu", (event, items: MenuItem[]) => {
   return new Promise<string | null>((resolve) => {
     let picked: string | null = null;
-    const menu = Menu.buildFromTemplate(
-      items.map((item) =>
+    const template = (list: MenuItem[]): Electron.MenuItemConstructorOptions[] =>
+      list.map((item) =>
         item.separator
           ? { type: "separator" as const }
-          : {
-              label: item.label,
-              enabled: item.enabled ?? true,
-              type: item.checked === undefined ? ("normal" as const) : ("checkbox" as const),
-              checked: item.checked,
-              click: () => (picked = item.id ?? null),
-            },
-      ),
-    );
+          : item.submenu
+            ? { label: item.label, enabled: item.enabled ?? true, submenu: template(item.submenu) }
+            : {
+                label: item.label,
+                enabled: item.enabled ?? true,
+                type: item.checked === undefined ? ("normal" as const) : ("checkbox" as const),
+                checked: item.checked,
+                click: () => (picked = item.id ?? null),
+              },
+      );
+    const menu = Menu.buildFromTemplate(template(items));
     // `callback` runs when the menu closes, which can be just before the click handler fires.
     menu.popup({
       window: BrowserWindow.fromWebContents(event.sender) ?? undefined,

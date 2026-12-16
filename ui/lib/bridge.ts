@@ -1,6 +1,13 @@
 /** The contract between the UI and the desktop shell's preload script. */
 
-export type MenuItem = { id?: string; label?: string; enabled?: boolean; checked?: boolean; separator?: boolean };
+export type MenuItem = {
+  id?: string;
+  label?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  separator?: boolean;
+  submenu?: MenuItem[];
+};
 
 export type DesktopBridge = {
   accentColor: string;

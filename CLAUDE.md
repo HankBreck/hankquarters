@@ -42,6 +42,13 @@ Never point a dev instance at the live data directory.
   Notes and answers go in `review.comment`, comments meant for GitHub in `review.draft`: drafts stay
   local, and only Hank posts them, from the UI. His questions arrive on the `questions` topic
   (`kind: "review"`) and in `review.questions`.
+- Todos: to file a review item for Hank, call `todos.add` with `text`, a markdown `note` (what to
+  review and why) and `attachments`, in one call:
+  `hq todos.add --text "Review the 1.11 plan" --note "..." --attachments '[{"session":"'$CLAUDE_CODE_HOST_SESSION_ID'"},{"file":"/abs/path/plan.md"},"https://github.com/o/r/pull/1"]'`.
+  An attachment is a Claude Code session id (`local_…`; your own is in `$CLAUDE_CODE_HOST_SESSION_ID`),
+  an absolute file path (markdown renders in hq), or a `claude:` or `https:` URL; give it as a string
+  or as `{session|file|url, label}`. Change them later with `todos.attach` / `todos.detach`, the note
+  with `todos.update --note`, and read one back with `todos.get`.
 - CLI: `hq ops`, `hq help <op>` (description and inputs), `hq <op> --key value`, `hq events --topic todos` (one JSON event per line; run it
   under Monitor to be woken by changes Hank makes in the UI).
 

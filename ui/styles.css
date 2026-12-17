@@ -482,6 +482,154 @@ body.dragging-todo * {
   color: var(--text-3);
 }
 
+.todo-layout {
+  display: flex;
+  overflow: hidden;
+}
+
+.todo-main {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+
+.todo-panel {
+  position: relative;
+  flex: none;
+  min-height: 0;
+  overflow: auto;
+  border-left: 1px solid var(--separator);
+}
+
+.todo-panel-body {
+  padding: 18px 20px 40px;
+}
+
+.todo-page-title {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  padding: 0;
+}
+
+.todo-page-title.done {
+  color: var(--text-2);
+}
+
+.todo-page-meta {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.todo-page-note.note-preview {
+  padding: 12px 0 8px;
+  min-height: 60px;
+  cursor: text;
+}
+
+.todo-page-text {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+  padding: 0;
+}
+
+.todo-attachments {
+  margin-top: 8px;
+}
+
+.todo-attachments .group-heading {
+  padding-left: 0;
+}
+
+.attachment {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  margin: 0 -8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+}
+
+.attachment:focus-visible {
+  outline: none;
+  background: var(--selected-inactive);
+}
+
+.attachment:disabled {
+  opacity: 0.7;
+}
+
+.attachment-icon {
+  flex: none;
+  width: 18px;
+  text-align: center;
+}
+
+.attachment-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.attachment-title {
+  color: var(--accent);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.attachment-detail {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  user-select: text;
+}
+
+.attachment-add {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.todo-file-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.todo-file-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 /* ---------- notes ---------- */
 
 .notes {

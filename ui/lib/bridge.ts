@@ -16,6 +16,8 @@ export type DesktopBridge = {
   openWindow: (hash: string) => void;
   hideCapture: () => void;
   notify: (title: string, body: string) => void;
+  /** Opens a claude: or https: link with its app, or an absolute file path with its default app. */
+  openLink: (target: string) => void;
   /** Commands sent by menus and shortcuts; returns an unsubscribe function. */
   onCommand: (listener: (command: string) => void) => () => void;
 };

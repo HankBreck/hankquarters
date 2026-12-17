@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { copyFileSync, mkdtempSync } from "node:fs";
+import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApp, type App } from "../server/app.ts";
 import { MIGRATIONS_DIR, migrationFiles, openDb } from "../server/db.ts";
 import { fireReminders, type Todo } from "../server/ops/todos.ts";
+import { classifyAttachment } from "../server/todo-attachments.ts";
 import { groupTodos, parseDue, parseRemind, placeTodo, type PlannedTodo } from "../server/todo-plan.ts";
 
 const tmp = (name: string) => mkdtempSync(join(tmpdir(), `hq-${name}-`));
@@ -35,7 +36,7 @@ test("the planning migration keeps every existing todo, its text and order, with
     ["parked", "backlog", null],
     ["second", "today", null],
   ]);
-  expect(rows.every((t) => t.priority === "none" && !t.due_date && !t.remind_at && !t.reminded_at)).toBe(true);
+  expect(rows.every((t) => t.priority === "none" && !t.due_date && !t.remind_at && !t.reminded_at && t.note === "")).toBe(true);
   db.close();
 });
 
@@ -114,4 +115,53 @@ test("a reminder notifies once when its time comes, skips done todos, and re-arm
 
   await op("todos.update", { id: soon.id, remind: "1m" });
   expect(fireReminders(ctx, new Date(Date.now() + 2 * 60_000))).toEqual([soon.id]);
+});
+
+test("attachments accept session ids, absolute paths and claude: or https: links, and nothing else", () => {
+  const kinds = ["local_ab-12", "claude://code/continue?session=local_ab-12", "/tmp/plan.md", "~/plan.md", "https://github.com/o/r/pull/1", "claude://claude.ai/artifact/9f0c"].map(
+    (s) => {
+      const r = classifyAttachment(s);
+      return "error" in r ? r.error : `${r.kind}:${r.target}`;
+    },
+  );
+  expect(kinds).toEqual([
+    "session:local_ab-12", "session:local_ab-12", "file:/tmp/plan.md", "file:~/plan.md", "url:https://github.com/o/r/pull/1", "url:claude://claude.ai/artifact/9f0c",
+  ]);
+  for (const bad of ["http://x.test", "javascript:alert(1)", "file:///etc/hosts", "plan.md", "/tmp/../etc/x.md", "claude://code/continue?session=../x"]) {
+    expect(classifyAttachment(bad)).toHaveProperty("error");
+  }
+});
+
+test("a session files a todo with a note and attachments in one call, then adds and removes them", async () => {
+  const todo = await op("todos.add", {
+    text: "Review the plan",
+    note: "## Why\nCheck the order.",
+    attachments: ["local_abc123", { file: "/tmp/plan.md", label: "Plan" }, "https://github.com/o/r/pull/7"],
+  });
+  expect(todo.note).toBe("## Why\nCheck the order.");
+  expect(todo.attachments.map((a: any) => [a.kind, a.target, a.label])).toEqual([
+    ["session", "local_abc123", null],
+    ["file", "/tmp/plan.md", "Plan"],
+    ["url", "https://github.com/o/r/pull/7", null],
+  ]);
+  await expect(op("todos.add", { text: "x", attachments: [{ session: "https://a.test" }] })).rejects.toThrow(/not a session/);
+
+  const after = await op("todos.attach", { id: todo.id, attachments: ["claude://claude.ai/artifact/1"] });
+  await op("todos.detach", { attachment_id: after[0].id });
+  expect((await op("todos.get", { id: todo.id })).attachments.map((a: any) => a.kind)).toEqual(["file", "url", "url"]);
+  expect((await op("todos.list")).today.find((t: Todo) => t.id === todo.id).attachment_count).toBe(3);
+
+  await op("todos.delete", { id: todo.id });
+  expect(app.db.query("SELECT count(*) AS n FROM todo_attachments WHERE todo_id = ?").get(todo.id)).toEqual({ n: 0 });
+});
+
+test("hq reads an attached file only when it is markdown", async () => {
+  const dir = tmp("files");
+  writeFileSync(join(dir, "plan.md"), "# Plan");
+  writeFileSync(join(dir, "secret.txt"), "no");
+  const todo = await op("todos.add", { text: "files", attachments: [join(dir, "plan.md"), join(dir, "secret.txt")] });
+  const [md, txt] = todo.attachments;
+  expect((await op("todos.read_attachment", { attachment_id: md.id })).text).toBe("# Plan");
+  await expect(op("todos.read_attachment", { attachment_id: txt.id })).rejects.toThrow(/markdown/);
+  expect(app.registry.list().find((o) => o.name === "todos.read_attachment")!.mcp).toBe(false);
 });

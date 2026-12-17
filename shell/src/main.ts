@@ -374,6 +374,16 @@ ipcMain.on("set-views", (_event, next: View[]) => {
 ipcMain.on("open-window", (_event, hash: string) => openPopout(hash));
 ipcMain.on("hide-capture", () => captureWindow?.hide());
 ipcMain.on("notify", (_event, { title, body }: { title: string; body: string }) => new Notification({ title, body }).show());
+// The renderer is the daemon's page, but it is checked again here: only these three kinds open.
+ipcMain.on("open-link", (_event, target: unknown) => {
+  if (typeof target !== "string") return;
+  if (/^(claude|https):\/\//.test(target)) shell.openExternal(target);
+  else if (target.startsWith("/") && !target.split("/").includes("..")) {
+    // Opening these would run them; show them in Finder instead.
+    if (/\.(app|command|tool|terminal|sh|zsh|bash|pkg|mpkg|workflow|scpt|scptd|jar|webloc|inetloc)\/?$/i.test(target)) shell.showItemInFolder(target);
+    else shell.openPath(target);
+  }
+});
 ipcMain.on("accent-color", (event) => {
   event.returnValue = `#${systemPreferences.getAccentColor().slice(0, 6)}`;
 });

@@ -9,6 +9,7 @@ const bridge: DesktopBridge = {
   openWindow: (hash) => ipcRenderer.send("open-window", hash),
   hideCapture: () => ipcRenderer.send("hide-capture"),
   notify: (title, body) => ipcRenderer.send("notify", { title, body }),
+  openLink: (target) => ipcRenderer.send("open-link", target),
   onCommand: (listener) => {
     const handler = (_: unknown, command: string) => listener(command);
     ipcRenderer.on("command", handler);

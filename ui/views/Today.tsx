@@ -13,11 +13,13 @@ import {
   type Priority,
   type Section,
 } from "../../server/todo-plan.ts";
+import { Splitter, useStoredWidth } from "../components/Splitter.tsx";
 import { Toolbar } from "../components/Toolbar.tsx";
 import { call, useOp } from "../lib/api.ts";
 import { useCommands } from "../lib/commands.ts";
 import { contextMenu } from "../lib/desktop.ts";
 import type { MenuItem } from "../lib/bridge.ts";
+import { TodoPage } from "./TodoPage.tsx";
 
 type Lists = { today: Todo[]; backlog: Todo[] };
 type Field = "text" | "due" | "remind";
@@ -45,6 +47,9 @@ export function Today() {
   const [selected, setSelected] = useState<number>();
   const [editing, setEditing] = useState<{ id: number; field: Field }>();
   const [drop, setDrop] = useState<Drop>();
+  // While open, the page beside the list follows the selected todo.
+  const [pageOpen, setPageOpen] = useState(false);
+  const [pageWidth, setPageWidth] = useStoredWidth("hq.today.pageWidth", 380);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const now = useMinute();
@@ -164,8 +169,10 @@ export function Today() {
     else if (e.key === "Enter" && current) setEditing({ id: current.id, field: "text" });
     else if (e.key === "d" && current && !e.metaKey) setEditing({ id: current.id, field: "due" });
     else if (e.key === "r" && current && !e.metaKey) setEditing({ id: current.id, field: "remind" });
+    else if (e.key === "o" && current && !e.metaKey) setPageOpen((open) => !open);
     else if (priority && current && !e.metaKey && !e.altKey) setPriority(current, priority);
     else if (e.key === "Backspace" && e.metaKey && current) remove(current);
+    else if (e.key === "Escape" && pageOpen) setPageOpen(false);
     else if (e.key === "Escape") setSelected(undefined);
     else return;
     e.preventDefault();
@@ -175,6 +182,7 @@ export function Today() {
     setSelected(t.id);
     const items: MenuItem[] = [
       { id: "toggle", label: t.done_at ? "Mark as Not Done" : "Mark as Done" },
+      { id: "open", label: "Open Page" },
       { id: "edit", label: "Edit" },
       { separator: true },
       {
@@ -213,6 +221,7 @@ export function Today() {
     const [action, arg = ""] = picked.split(/:(.*)/);
     if (action === "toggle") toggle(t);
     if (action === "edit") setEditing({ id: t.id, field: "text" });
+    if (action === "open") setPageOpen(true);
     if (action === "priority") setPriority(t, arg as Priority);
     if (action === "due") setDue(t, parseDue(arg) ?? null);
     if (action === "due-other") setEditing({ id: t.id, field: "due" });
@@ -290,6 +299,7 @@ export function Today() {
         className={`todo-row${t.id === selected ? " selected" : ""}${t.done_at ? " done" : ""}${drop?.id === t.id ? " dragging" : ""}`}
         onMouseDown={() => setSelected(t.id)}
         onPointerDown={(e) => onRowPointerDown(e, t)}
+        onClick={(e) => !(e.target as HTMLElement).closest("button, input") && setPageOpen(true)}
         onDoubleClick={() => setEditing({ id: t.id, field: "text" })}
         onContextMenu={(e) => onRowMenu(e, t)}
       >
@@ -319,6 +329,11 @@ export function Today() {
           />
         ) : (
           <span className="todo-text">{t.text}</span>
+        )}
+        {(t.note || !!t.attachment_count) && (
+          <span className="todo-chip" title={t.attachment_count ? `${t.attachment_count} attachments` : "Has notes"}>
+            {t.attachment_count ? `📎 ${t.attachment_count}` : "≡"}
+          </span>
         )}
         {isEditing("due") ? (
           <WhenField
@@ -365,52 +380,60 @@ export function Today() {
         title="Today"
         subtitle={now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}
       />
-      <div className="page-body">
-        <div className="todo-page">
-          <input
-            ref={inputRef}
-            className="field todo-input"
-            placeholder="New todo — Return for Today, ⇧Return for No Date"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") add(e.shiftKey ? "backlog" : "today");
-              if (e.key === "ArrowDown" && all[0]) {
-                setSelected(all[0].id);
-                listRef.current?.focus();
-              }
-            }}
-          />
-          {error && <p className="error">{error}</p>}
-          <div className="todo-lists" ref={listRef} tabIndex={0} onKeyDown={onListKey}>
-            {shown.map(({ id: section, title }) => {
-              const items = groups[section];
-              const others = drop ? items.filter((t) => t.id !== drop.id) : items;
-              const dropHere = drop?.section === section;
-              return (
-                <div key={section} className="todo-group" data-section={section}>
-                  <div className="group-heading">
-                    {title}
-                    {section === "today" && openToday > 0 && <span className="group-count">{openToday}</span>}
+      <div className="page-body todo-layout">
+        <div className="todo-main">
+          <div className="todo-page">
+            <input
+              ref={inputRef}
+              className="field todo-input"
+              placeholder="New todo — Return for Today, ⇧Return for No Date"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") add(e.shiftKey ? "backlog" : "today");
+                if (e.key === "ArrowDown" && all[0]) {
+                  setSelected(all[0].id);
+                  listRef.current?.focus();
+                }
+              }}
+            />
+            {error && <p className="error">{error}</p>}
+            <div className="todo-lists" ref={listRef} tabIndex={0} onKeyDown={onListKey}>
+              {shown.map(({ id: section, title }) => {
+                const items = groups[section];
+                const others = drop ? items.filter((t) => t.id !== drop.id) : items;
+                const dropHere = drop?.section === section;
+                return (
+                  <div key={section} className="todo-group" data-section={section}>
+                    <div className="group-heading">
+                      {title}
+                      {section === "today" && openToday > 0 && <span className="group-count">{openToday}</span>}
+                    </div>
+                    {items.length === 0 && !dropHere && (
+                      <div className="todo-empty">{section === "today" ? "All clear." : "Nothing parked."}</div>
+                    )}
+                    {items.map((t) => (
+                      <Fragment key={t.id}>
+                        {dropHere && t.id !== drop.id && others.indexOf(t) === drop.index && dropIndicator(section, others, drop.index)}
+                        {renderRow(t, section)}
+                      </Fragment>
+                    ))}
+                    {dropHere && drop.index === others.length && dropIndicator(section, others, drop.index)}
                   </div>
-                  {items.length === 0 && !dropHere && (
-                    <div className="todo-empty">{section === "today" ? "All clear." : "Nothing parked."}</div>
-                  )}
-                  {items.map((t) => (
-                    <Fragment key={t.id}>
-                      {dropHere && t.id !== drop.id && others.indexOf(t) === drop.index && dropIndicator(section, others, drop.index)}
-                      {renderRow(t, section)}
-                    </Fragment>
-                  ))}
-                  {dropHere && drop.index === others.length && dropIndicator(section, others, drop.index)}
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+            <p className="todo-hints">
+              Return edit · O page · D due date · R reminder · 0–3 priority · ⌘↑ ⌘↓ reorder · drag to move
+            </p>
           </div>
-          <p className="todo-hints">
-            Return edit · D due date · R reminder · 0–3 priority · ⌘↑ ⌘↓ reorder · drag to move
-          </p>
         </div>
+        {pageOpen && selected !== undefined && (
+          <aside className="todo-panel" style={{ width: pageWidth }}>
+            <Splitter width={pageWidth} onChange={setPageWidth} initial={380} min={280} max={900} edge="left" />
+            <TodoPage id={selected} onLeave={() => listRef.current?.focus()} />
+          </aside>
+        )}
       </div>
     </div>
   );
